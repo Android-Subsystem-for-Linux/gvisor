@@ -15,6 +15,7 @@
 package kernel
 
 import (
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/abi/linux/errno"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
@@ -24,7 +25,9 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/futex"
 	"gvisor.dev/gvisor/pkg/sentry/loader"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/syserr"
+	"gvisor.dev/gvisor/pkg/usermem"
 )
 
 var errNoSyscalls = syserr.New("no syscall table found", errno.ENOEXEC)
@@ -54,6 +57,44 @@ type TaskImage struct {
 	// NotDumpable is true if the task must be made non-dumpable, see
 	// fs/exec.c:would_dump().
 	NotDumpable bool
+
+	// These are consumed before the new image becomes runnable, but may be
+	// held across siblingExitStop during save/restore.
+	execFD          *vfs.FileDescription
+	execFDValueAddr hostarch.Addr
+}
+
+// installExecFD installs image.execFD into fdt, patches AT_EXECFD on the new
+// user stack and in MemoryManager.Auxv, and drops the image's reference.
+func (image *TaskImage) installExecFD(ctx context.Context, fdt *FDTable) error {
+	if image.execFD == nil {
+		return nil
+	}
+	fd, err := fdt.NewFD(ctx, 0, image.execFD, FDFlags{})
+	if err != nil {
+		return err
+	}
+	var value [8]byte
+	hostarch.ByteOrder.PutUint64(value[:], uint64(fd))
+	m := image.MemoryManager
+	if _, err := m.CopyOut(ctx, image.execFDValueAddr, value[:], usermem.IOOpts{}); err != nil {
+		if removed := fdt.Remove(ctx, fd); removed != nil {
+			removed.DecRef(ctx)
+		}
+		return err
+	}
+	auxv := m.Auxv()
+	for i := range auxv {
+		if auxv[i].Key == linux.AT_EXECFD {
+			auxv[i].Value = hostarch.Addr(fd)
+			break
+		}
+	}
+	m.SetAuxv(auxv)
+	image.execFD.DecRef(ctx)
+	image.execFD = nil
+	image.execFDValueAddr = 0
+	return nil
 }
 
 // release releases all resources held by the TaskImage. release is called by
@@ -65,6 +106,11 @@ func (image *TaskImage) release(ctx context.Context) {
 		image.MemoryManager.DecUsers(ctx)
 		image.MemoryManager = nil
 	}
+	if image.execFD != nil {
+		image.execFD.DecRef(ctx)
+		image.execFD = nil
+	}
+	image.execFDValueAddr = 0
 	image.fu = nil
 }
 
@@ -152,12 +198,18 @@ func (k *Kernel) LoadTaskImage(ctx context.Context, args loader.LoadArgs) (*Task
 	}
 	defer m.DecUsers(ctx)
 	args.MemoryManager = m
+	args.BinaryFormats = k.binaryFormats
 	args.StartupTimeline.Reached("memory manager created")
 
 	info, creds, secureExec, err := loader.Load(ctx, args, k.extraAuxv, k.vdso)
 	if err != nil {
 		return nil, nil, false, err
 	}
+	defer func() {
+		if info.ExecFD != nil {
+			info.ExecFD.DecRef(ctx)
+		}
+	}()
 
 	// Lookup our new syscall table.
 	st, ok := LookupSyscallTable(info.OS, info.Arch.Arch())
@@ -178,12 +230,16 @@ func (k *Kernel) LoadTaskImage(ctx context.Context, args loader.LoadArgs) (*Task
 	if !m.IncUsers() {
 		panic("Failed to increment users count on new MM")
 	}
-	return &TaskImage{
-		Name:          info.Name,
-		Arch:          info.Arch,
-		MemoryManager: m,
-		fu:            k.futexes.Fork(),
-		st:            st,
-		NotDumpable:   info.NotDumpable,
-	}, creds, secureExec, nil
+	image := &TaskImage{
+		Name:            info.Name,
+		Arch:            info.Arch,
+		MemoryManager:   m,
+		fu:              k.futexes.Fork(),
+		st:              st,
+		NotDumpable:     info.NotDumpable,
+		execFD:          info.ExecFD,
+		execFDValueAddr: info.ExecFDValueAddr,
+	}
+	info.ExecFD = nil
+	return image, creds, secureExec, nil
 }
