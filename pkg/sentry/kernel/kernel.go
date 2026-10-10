@@ -172,6 +172,9 @@ type Kernel struct {
 	// Kernel.
 	platform.Platform `state:"nosave"`
 
+	// Binary format registration is owned by the embedding runtime.
+	binaryFormats loader.BinaryFormatHandler `state:"nosave"`
+
 	// mf provides application memory.
 	mf *pgalloc.MemoryFile `state:"nosave"`
 
@@ -1594,6 +1597,10 @@ func (k *Kernel) CreateProcess(args CreateProcessArgs) (*ThreadGroup, ThreadID, 
 	image, newCreds, _, se := k.LoadTaskImage(ctx, loadArgs)
 	if se != nil {
 		return nil, 0, errors.New(se.String())
+	}
+	if err := image.installExecFD(ctx, args.FDTable); err != nil {
+		image.release(ctx)
+		return nil, 0, err
 	}
 	args.StartupTimeline.Reached("task image loaded")
 	args.FDTable.IncRef()

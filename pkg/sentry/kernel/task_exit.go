@@ -330,11 +330,17 @@ func (*runExitMain) execute(t *Task) taskRunState {
 	if taskMM != nil {
 		t.userDumpable = (taskMM.Dumpability() == mm.UserDumpable)
 	}
+	execFD := t.image.execFD
 	t.image.MemoryManager = nil
+	t.image.execFD = nil
+	t.image.execFDValueAddr = 0
 	t.image.fu = nil
 	t.mu.Unlock()
 	if taskMM != nil {
 		taskMM.DecUsers(t)
+	}
+	if execFD != nil {
+		execFD.DecRef(t)
 	}
 
 	// Releasing the MM unblocks a blocked CLONE_VFORK parent.
