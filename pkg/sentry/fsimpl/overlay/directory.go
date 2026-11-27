@@ -41,7 +41,7 @@ func (d *dentry) collectWhiteoutsForRmdirLocked(ctx context.Context) (map[string
 	vfsObj := d.fs.vfsfs.VirtualFilesystem()
 	var readdirErr error
 	whiteouts := make(map[string]bool)
-	var maybeWhiteouts []string
+	var maybeWhiteouts, ociWhiteouts, maybeOCIWhiteouts []string
 	d.iterLayers(func(layerVD vfs.VirtualDentry, isUpper bool) bool {
 		if err := d.fs.checkLayerAccess(ctx, layerVD, linux.LANDLOCK_ACCESS_FS_READ_DIR); err != nil {
 			readdirErr = err
@@ -59,18 +59,32 @@ func (d *dentry) collectWhiteoutsForRmdirLocked(ctx context.Context) (map[string
 		}
 		defer layerFD.DecRef(ctx)
 
-		// Reuse slice allocated for maybeWhiteouts from a previous layer to
-		// reduce allocations.
+		// Reuse slices allocated from a previous layer to reduce allocations.
 		maybeWhiteouts = maybeWhiteouts[:0]
+		ociWhiteouts = ociWhiteouts[:0]
+		maybeOCIWhiteouts = maybeOCIWhiteouts[:0]
 		err = layerFD.IterDirents(ctx, vfs.IterDirentsCallbackFunc(func(dirent vfs.Dirent) error {
 			if dirent.Name == "." || dirent.Name == ".." {
 				return nil
+			}
+			if name, ok := d.fs.ociWhiteoutTarget(dirent.Name); ok {
+				switch dirent.Type {
+				case linux.DT_REG:
+					// The whiteout applies to layers below this one.
+					ociWhiteouts = append(ociWhiteouts, name)
+					return nil
+				case linux.DT_UNKNOWN:
+					maybeOCIWhiteouts = append(maybeOCIWhiteouts, dirent.Name)
+					return nil
+				default:
+					return linuxerr.ENOTEMPTY
+				}
 			}
 			if _, ok := whiteouts[dirent.Name]; ok {
 				// This file has been whited-out in a previous layer.
 				return nil
 			}
-			if dirent.Type == linux.DT_CHR {
+			if !d.fs.opts.OCIWhiteouts && dirent.Type == linux.DT_CHR {
 				// We have to determine if this is a whiteout, which doesn't
 				// count against the directory's emptiness. However, we can't
 				// do so while holding locks held by layerFD.IterDirents().
@@ -104,6 +118,32 @@ func (d *dentry) collectWhiteoutsForRmdirLocked(ctx context.Context) (map[string
 				return false
 			}
 			whiteouts[maybeWhiteoutName] = isUpper
+		}
+		for _, maybeName := range maybeOCIWhiteouts {
+			stat, err := vfsObj.StatAt(ctx, d.fs.creds, &vfs.PathOperation{
+				Root:  layerVD,
+				Start: layerVD,
+				Path:  fspath.Parse(maybeName),
+			}, &vfs.StatOptions{Mask: linux.STATX_TYPE})
+			if linuxerr.Equals(linuxerr.ENOENT, err) {
+				continue
+			}
+			if err != nil {
+				readdirErr = err
+				return false
+			}
+			if stat.Mask&linux.STATX_TYPE == 0 || stat.Mode&linux.S_IFMT != linux.S_IFREG {
+				readdirErr = linuxerr.ENOTEMPTY
+				return false
+			}
+			if target, ok := d.fs.ociWhiteoutTarget(maybeName); ok {
+				ociWhiteouts = append(ociWhiteouts, target)
+			}
+		}
+		for _, name := range ociWhiteouts {
+			if _, ok := whiteouts[name]; !ok {
+				whiteouts[name] = isUpper
+			}
 		}
 		// Continue iteration since we haven't found any non-whiteout files in
 		// this directory yet.
@@ -216,6 +256,7 @@ func (d *dentry) getDirentsLocked(ctx context.Context) ([]vfs.Dirent, error) {
 	var readdirErr error
 	prevDirents := make(map[string]struct{})
 	var maybeWhiteouts []vfs.Dirent
+	var ociWhiteouts, maybeOCIWhiteouts []string
 	d.iterLayers(func(layerVD vfs.VirtualDentry, isUpper bool) bool {
 		if err := d.fs.checkLayerAccess(ctx, layerVD, linux.LANDLOCK_ACCESS_FS_READ_DIR); err != nil {
 			readdirErr = err
@@ -233,11 +274,22 @@ func (d *dentry) getDirentsLocked(ctx context.Context) ([]vfs.Dirent, error) {
 		}
 		defer layerFD.DecRef(ctx)
 
-		// Reuse slice allocated for maybeWhiteouts from a previous layer to
-		// reduce allocations.
+		// Reuse slices allocated from a previous layer to reduce allocations.
 		maybeWhiteouts = maybeWhiteouts[:0]
+		ociWhiteouts = ociWhiteouts[:0]
+		maybeOCIWhiteouts = maybeOCIWhiteouts[:0]
 		err = layerFD.IterDirents(ctx, vfs.IterDirentsCallbackFunc(func(dirent vfs.Dirent) error {
 			if dirent.Name == "." || dirent.Name == ".." {
+				return nil
+			}
+			if name, ok := d.fs.ociWhiteoutTarget(dirent.Name); ok {
+				switch dirent.Type {
+				case linux.DT_REG:
+					// The whiteout hides name on layers below this one.
+					ociWhiteouts = append(ociWhiteouts, name)
+				case linux.DT_UNKNOWN:
+					maybeOCIWhiteouts = append(maybeOCIWhiteouts, dirent.Name)
+				}
 				return nil
 			}
 			if _, ok := prevDirents[dirent.Name]; ok {
@@ -246,7 +298,7 @@ func (d *dentry) getDirentsLocked(ctx context.Context) ([]vfs.Dirent, error) {
 				return nil
 			}
 			prevDirents[dirent.Name] = struct{}{}
-			if dirent.Type == linux.DT_CHR {
+			if !d.fs.opts.OCIWhiteouts && dirent.Type == linux.DT_CHR {
 				// We can't determine if this file is a whiteout while holding
 				// locks held by layerFD.IterDirents().
 				maybeWhiteouts = append(maybeWhiteouts, dirent)
@@ -281,6 +333,28 @@ func (d *dentry) getDirentsLocked(ctx context.Context) ([]vfs.Dirent, error) {
 			}
 			dirent.NextOff = int64(len(dirents) + 1)
 			dirents = append(dirents, dirent)
+		}
+		for _, maybeName := range maybeOCIWhiteouts {
+			stat, err := vfsObj.StatAt(ctx, d.fs.creds, &vfs.PathOperation{
+				Root:  layerVD,
+				Start: layerVD,
+				Path:  fspath.Parse(maybeName),
+			}, &vfs.StatOptions{Mask: linux.STATX_TYPE})
+			if linuxerr.Equals(linuxerr.ENOENT, err) {
+				continue
+			}
+			if err != nil {
+				readdirErr = err
+				return false
+			}
+			if stat.Mask&linux.STATX_TYPE != 0 && stat.Mode&linux.S_IFMT == linux.S_IFREG {
+				if target, ok := d.fs.ociWhiteoutTarget(maybeName); ok {
+					ociWhiteouts = append(ociWhiteouts, target)
+				}
+			}
+		}
+		for _, name := range ociWhiteouts {
+			prevDirents[name] = struct{}{}
 		}
 		return true
 	})
