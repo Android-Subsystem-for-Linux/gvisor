@@ -90,6 +90,21 @@ type FilesystemOptions struct {
 	// LowerRoots contains the roots of the immutable lower layers of the
 	// overlay. LowerRoots is immutable.
 	LowerRoots []vfs.VirtualDentry
+
+	// If OCIWhiteouts is true, whiteouts in all layers use the OCI image layer
+	// (AUFS) format: the whiteout for X is an empty regular file named .wh.X,
+	// rather than a character device with device number 0. Names with the
+	// .wh. prefix are reserved. Opaque directories still use the overlay
+	// xattr. OCIWhiteouts is immutable.
+	OCIWhiteouts bool
+
+	// MaxCachedDentries is the number of dentries without references that the
+	// filesystem keeps for later path resolution, most recently released
+	// first. If it is zero, a dentry is destroyed when its last reference is
+	// dropped, and every resolution looks the name up in each layer again.
+	// Caching relies on the layers changing only through the overlay.
+	// MaxCachedDentries is immutable.
+	MaxCachedDentries uint64
 }
 
 // filesystem implements vfs.FilesystemImpl.
@@ -209,6 +224,17 @@ type filesystem struct {
 	// restoredDentries holds live dentries decoded during state.Load until
 	// CompleteRestore drains it.
 	restoredDentries []*dentry `state:"nosave"`
+
+	// cachedHead and cachedTail are the most and least recently released
+	// dentries kept by opts.MaxCachedDentries, linked through
+	// dentry.cachedNext and dentry.cachedPrev; cachedLen is their number.
+	// evicting guards against nested eviction when destroying a cached victim
+	// releases its parent into the cache. PrepareSave empties the list. They
+	// are protected by renameMu held for writing.
+	cachedHead *dentry `state:"nosave"`
+	cachedTail *dentry `state:"nosave"`
+	cachedLen  uint64  `state:"nosave"`
+	evicting   bool    `state:"nosave"`
 }
 
 func layerStackDepth(vd vfs.VirtualDentry) int {
@@ -599,6 +625,10 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 			ctx.Debugf("overlay.FilesystemType.GetFilesystem: failed to StatFSAt on lower layer root: %v", err)
 		}
 	}
+	if fsopts.OCIWhiteouts {
+		// Every file name must leave room for its whiteout.
+		fs.maxFilenameLen -= uint64(len(ociWhiteoutPrefix))
+	}
 
 	// Probe (trusted|user).overlay.* xattr support on the upper layer.
 	// Similar to what Linux does in fs/overlayfs/super.c:ovl_make_workdir().
@@ -672,7 +702,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	if rootStat.Mask&rootStatMask != rootStatMask {
 		return nil, nil, linuxerr.EREMOTE
 	}
-	if isWhiteout(&rootStat) {
+	if fs.isWhiteout(&rootStat) {
 		ctx.Infof("overlay.FilesystemType.GetFilesystem: filesystem root is a whiteout")
 		return nil, nil, linuxerr.EINVAL
 	}
@@ -768,6 +798,10 @@ func clonePrivateMount(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds
 
 // Release implements vfs.FilesystemImpl.Release.
 func (fs *filesystem) Release(ctx context.Context) {
+	renameIdx := fs.renameLockIndex()
+	fs.renameMu.NestedLock(renameIdx)
+	fs.evictAllLocked(ctx)
+	fs.renameMu.NestedUnlock(renameIdx)
 	vfsObj := fs.vfsfs.VirtualFilesystem()
 	vfsObj.PutAnonBlockDevMinor(fs.dirDevMinor)
 	for _, lowerDevMinor := range fs.lowerDevMinors {
@@ -817,6 +851,9 @@ func (fs *filesystem) statFS(ctx context.Context) (linux.Statfs, error) {
 		return linux.Statfs{}, err
 	}
 	fsstat.Type = linux.OVERLAYFS_SUPER_MAGIC
+	if fs.opts.OCIWhiteouts && fsstat.NameLength > fs.maxFilenameLen {
+		fsstat.NameLength = fs.maxFilenameLen
+	}
 	return fsstat, nil
 }
 
@@ -863,6 +900,27 @@ func (fs *filesystem) TarUpperLayer(ctx context.Context, outFD *os.File) error {
 	return ts.TarUpperLayer(ctx, outFD)
 }
 
+const (
+	lowerWhiteoutUnknown uint8 = iota
+	lowerWhiteoutScanned
+	lowerWhiteoutFailed
+)
+
+// lowerWhiteoutScanThreshold is the number of OCI whiteout lookup misses in a
+// non-bottom lower directory before overlay scans that lower directory once to
+// cache its whiteout targets. Delaying the scan avoids opening read handles and
+// iterating dirents on cold directories that only see a few misses.
+const lowerWhiteoutScanThreshold = 4
+
+// lowerWhiteoutCache caches the OCI whiteout targets present in a single
+// immutable non-bottom lower directory layer. Protected by the owning dentry's
+// dirMu.
+type lowerWhiteoutCache struct {
+	misses  uint8
+	state   uint8
+	targets map[string]struct{}
+}
+
 // dentry implements vfs.DentryImpl.
 //
 // +stateify savable
@@ -901,12 +959,27 @@ type dentry struct {
 	// children for which dentries have been instantiated to those dentries,
 	// and dirents (if not nil) is a cache of dirents as returned by
 	// directoryFDs representing this directory. direntsCopiedUp is true if
-	// dirents was read after this dentry was copied up. children, dirents,
-	// and direntsCopiedUp are protected by dirMu.
+	// dirents was read after this dentry was copied up. lowerWhiteouts (if not
+	// nil) has length len(lowerVDs)-1 and caches OCI whiteout targets for each
+	// non-bottom lower layer. children, dirents, direntsCopiedUp, and
+	// lowerWhiteouts are protected by dirMu.
 	dirMu           dirMutex `state:"nosave"`
 	children        map[string]*dentry
-	dirents         []vfs.Dirent `state:"nosave"`
-	direntsCopiedUp bool         `state:"nosave"`
+	dirents         []vfs.Dirent         `state:"nosave"`
+	direntsCopiedUp bool                 `state:"nosave"`
+	lowerWhiteouts  []lowerWhiteoutCache `state:"nosave"`
+
+	// If cached is true, d is in filesystem's list of cached dentries; it may
+	// have regained references since. cached, cachedPrev, and cachedNext are
+	// protected by filesystem.renameMu held for writing.
+	//
+	// referenced is set lock-free on path lookup cache hits and consumed by
+	// eviction as a CLOCK/second-chance bit, avoiding list mutations under
+	// renameMu read locks.
+	cached     bool              `state:"nosave"`
+	referenced atomicbitops.Bool `state:"nosave"`
+	cachedPrev *dentry           `state:"nosave"`
+	cachedNext *dentry           `state:"nosave"`
 
 	// upperVD and lowerVDs are the files from the overlay filesystem's layers
 	// that comprise the file on the overlay filesystem.
@@ -1085,11 +1158,108 @@ func (d *dentry) checkDropLocked(ctx context.Context) {
 	// deleted. Note that overlayfs never calls VFS.InvalidateDentry(), so
 	// d.vfsd.IsDead() indicates that d was deleted.
 	if !d.vfsd.IsDead() && d.watches.Size() > 0 {
+		d.uncacheLocked()
 		return
 	}
 
-	// Refs is still zero; destroy it.
-	d.destroyLocked(ctx)
+	if d.vfsd.IsDead() || d.fs.opts.MaxCachedDentries == 0 {
+		d.uncacheLocked()
+		d.destroyLocked(ctx)
+		return
+	}
+	// Evict before inserting d so a newly cached dentry is never discarded
+	// immediately when all existing cached dentries have referenced set.
+	d.uncacheLocked()
+	if !d.fs.evicting && d.fs.cachedLen >= d.fs.opts.MaxCachedDentries {
+		d.fs.evicting = true
+		for d.fs.cachedLen >= d.fs.opts.MaxCachedDentries {
+			d.fs.evictLocked(ctx, true /* secondChance */)
+		}
+		d.fs.evicting = false
+	}
+	d.insertCacheHeadLocked()
+}
+
+// insertCacheHeadLocked inserts d at the head of its filesystem's cached
+// dentry list with its second-chance bit cleared.
+//
+// Preconditions:
+//   - d.fs.renameMu must be locked for writing.
+//   - !d.cached.
+func (d *dentry) insertCacheHeadLocked() {
+	d.cached = true
+	d.referenced.Store(false)
+	d.cachedPrev = nil
+	d.cachedNext = d.fs.cachedHead
+	if d.cachedNext != nil {
+		d.cachedNext.cachedPrev = d
+	} else {
+		d.fs.cachedTail = d
+	}
+	d.fs.cachedHead = d
+	d.fs.cachedLen++
+}
+
+// uncacheLocked removes d from its filesystem's cached dentries if it is
+// there.
+//
+// Preconditions: d.fs.renameMu must be locked for writing.
+func (d *dentry) uncacheLocked() {
+	if !d.cached {
+		return
+	}
+	if d.cachedPrev != nil {
+		d.cachedPrev.cachedNext = d.cachedNext
+	} else {
+		d.fs.cachedHead = d.cachedNext
+	}
+	if d.cachedNext != nil {
+		d.cachedNext.cachedPrev = d.cachedPrev
+	} else {
+		d.fs.cachedTail = d.cachedPrev
+	}
+	d.cached, d.cachedPrev, d.cachedNext = false, nil, nil
+	d.fs.cachedLen--
+}
+
+// evictLocked removes one entry from the cached dentry list and destroys it
+// unless it regained references or has active inotify watches. When
+// secondChance is true, a candidate whose referenced bit was set by a lookup
+// hit is rotated to cachedHead with referenced cleared instead of being
+// destroyed. Destroying a victim may cache its parent.
+//
+// Preconditions:
+//   - fs.renameMu must be locked for writing.
+//   - fs.cachedLen != 0.
+func (fs *filesystem) evictLocked(ctx context.Context, secondChance bool) {
+	for fs.cachedLen != 0 {
+		victim := fs.cachedTail
+		if victim.refs.Load() != 0 || (!victim.vfsd.IsDead() && victim.watches.Size() > 0) {
+			victim.uncacheLocked()
+			return
+		}
+		if secondChance && victim.referenced.Swap(false) {
+			victim.uncacheLocked()
+			victim.insertCacheHeadLocked()
+			continue
+		}
+		victim.uncacheLocked()
+		victim.destroyLocked(ctx)
+		return
+	}
+}
+
+// evictAllLocked destroys every cached dentry without references, including
+// the parents that this releases.
+//
+// Preconditions: fs.renameMu must be locked for writing.
+func (fs *filesystem) evictAllLocked(ctx context.Context) {
+	prev := fs.evicting
+	fs.evicting = true
+	for fs.cachedLen != 0 {
+		fs.evictLocked(ctx, false /* secondChance */)
+	}
+	fs.evicting = prev
 }
 
 // destroyLocked destroys the dentry.

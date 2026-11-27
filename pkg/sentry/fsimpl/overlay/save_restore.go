@@ -67,7 +67,13 @@ func (d *dentry) loadDefaultACL(_ goContext.Context, defaultACL *vfs.PosixACL) {
 }
 
 // PrepareSave implements vfs.FilesystemImplSaveRestoreExtension.PrepareSave.
+// Cached dentries are not saved: the list that holds them is not, and a
+// restored filesystem resolves their names again.
 func (fs *filesystem) PrepareSave(ctx context.Context, opts vfs.PrepareSaveOptions) error {
+	renameIdx := fs.renameLockIndex()
+	fs.renameMu.NestedLock(renameIdx)
+	defer fs.renameMu.NestedUnlock(renameIdx)
+	fs.evictAllLocked(ctx)
 	return nil
 }
 
