@@ -576,7 +576,6 @@ func (t *Task) Start(tid ThreadID) {
 	if t.runState == nil {
 		return
 	}
-	t.registerProcessName()
 	t.goroutineStopped.Add(1)
 	t.tg.liveGoroutines.Add(1)
 	t.tg.pidns.owner.runningGoroutines.Add(1)

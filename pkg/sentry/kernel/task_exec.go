@@ -295,6 +295,7 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 		oldTID = tracer.tg.pidns.tids[t]
 	}
 	t.promoteLocked()
+	groupID := uint64(t.tg.pidns.owner.Root.tgids[t.tg])
 	// "POSIX timers are not preserved (timer_create(2))." - execve(2). Handle
 	// this first since POSIX timers are protected by the signal mutex, which
 	// we're about to change. Note that we have to stop and destroy timers
@@ -419,10 +420,7 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 	// Update credentials to reflect the execve. This should precede switching
 	// MMs to ensure that dumpability has been reset first, if needed.
 	t.creds.Store(r.newCreds)
-	ts := t.tg.pidns.owner
-	ts.mu.RLock()
 	t.mu.Lock()
-	groupID := uint64(ts.Root.tgids[t.tg])
 	if observer := t.processNameObserverLocked(); observer != nil {
 		observer.RemoveProcessName(groupID)
 	}
@@ -432,7 +430,6 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 		observer.RegisterProcessName(groupID, t.image.Name)
 	}
 	t.mu.Unlock()
-	ts.mu.RUnlock()
 
 	// Don't hold t.mu while calling t.image.release(), that may
 	// attempt to acquire TaskImage.MemoryManager.mappingMu, a lock order
