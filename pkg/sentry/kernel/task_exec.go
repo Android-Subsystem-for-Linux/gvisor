@@ -421,13 +421,12 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 	// MMs to ensure that dumpability has been reset first, if needed.
 	t.creds.Store(r.newCreds)
 	t.mu.Lock()
-	if observer := t.processNameObserverLocked(); observer != nil {
-		observer.RemoveProcessName(groupID)
-	}
 	oldImage := t.image
 	t.image = *r.image
+	// Keep the group's registration order: the first group of an address
+	// space stays its representative across exec.
 	if observer := t.processNameObserverLocked(); observer != nil {
-		observer.RegisterProcessName(groupID, t.image.Name)
+		observer.SetProcessName(groupID, t.image.Name)
 	}
 	t.mu.Unlock()
 
