@@ -459,6 +459,11 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 	// As a final step, initialize the platform context. This may require
 	// other pieces to be initialized as the task is used the context.
 	t.p = cfg.Kernel.Platform.NewContext(t.AsyncContext())
+	if isFirstTask {
+		if observer := t.processNameObserverLocked(); observer != nil {
+			observer.RegisterProcessName(uint64(ts.Root.tgids[tg]), t.image.Name)
+		}
+	}
 	t.mu.Unlock()
 	tg.signalHandlers.mu.Unlock()
 
@@ -571,6 +576,7 @@ func (t *Task) Start(tid ThreadID) {
 	if t.runState == nil {
 		return
 	}
+	t.registerProcessName()
 	t.goroutineStopped.Add(1)
 	t.tg.liveGoroutines.Add(1)
 	t.tg.pidns.owner.runningGoroutines.Add(1)

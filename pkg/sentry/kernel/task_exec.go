@@ -419,10 +419,20 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 	// Update credentials to reflect the execve. This should precede switching
 	// MMs to ensure that dumpability has been reset first, if needed.
 	t.creds.Store(r.newCreds)
+	ts := t.tg.pidns.owner
+	ts.mu.RLock()
 	t.mu.Lock()
+	groupID := uint64(ts.Root.tgids[t.tg])
+	if observer := t.processNameObserverLocked(); observer != nil {
+		observer.RemoveProcessName(groupID)
+	}
 	oldImage := t.image
 	t.image = *r.image
+	if observer := t.processNameObserverLocked(); observer != nil {
+		observer.RegisterProcessName(groupID, t.image.Name)
+	}
 	t.mu.Unlock()
+	ts.mu.RUnlock()
 
 	// Don't hold t.mu while calling t.image.release(), that may
 	// attempt to acquire TaskImage.MemoryManager.mappingMu, a lock order

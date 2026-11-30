@@ -325,7 +325,14 @@ func (*runExitMain) execute(t *Task) taskRunState {
 	// done with t.mu held, but the mm.DecUsers() call must be done outside
 	// of that lock.
 	t.p.PrepareExit()
+	ts := t.tg.pidns.owner
+	ts.mu.RLock()
 	t.mu.Lock()
+	if lastExiter {
+		if observer := t.processNameObserverLocked(); observer != nil {
+			observer.RemoveProcessName(uint64(ts.Root.tgids[t.tg]))
+		}
+	}
 	taskMM := t.image.MemoryManager
 	if taskMM != nil {
 		t.userDumpable = (taskMM.Dumpability() == mm.UserDumpable)
@@ -333,6 +340,7 @@ func (*runExitMain) execute(t *Task) taskRunState {
 	t.image.MemoryManager = nil
 	t.image.fu = nil
 	t.mu.Unlock()
+	ts.mu.RUnlock()
 	if taskMM != nil {
 		taskMM.DecUsers(t)
 	}

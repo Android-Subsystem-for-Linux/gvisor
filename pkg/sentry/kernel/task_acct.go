@@ -25,6 +25,7 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
 
@@ -198,10 +199,51 @@ func (t *Task) Name() string {
 
 // SetName changes t's name.
 func (t *Task) SetName(name string) {
+	ts := t.tg.pidns.owner
+	ts.mu.RLock()
+	defer ts.mu.RUnlock()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.image.Name = name
+	if t.tg.leader == t {
+		if observer := t.processNameObserverLocked(); observer != nil {
+			observer.SetProcessName(uint64(ts.Root.tgids[t.tg]), name)
+		}
+	}
 	t.Debugf("Set thread name to %q", name)
+}
+
+// processNameObserverLocked returns the optional host diagnostics observer.
+// The task's MM reference must remain live until the notification is queued.
+//
+// +checklocks:t.mu
+func (t *Task) processNameObserverLocked() platform.ProcessNameObserver {
+	if t.image.MemoryManager == nil {
+		return nil
+	}
+	observer, _ := t.image.MemoryManager.AddressSpace().(platform.ProcessNameObserver)
+	return observer
+}
+
+// registerProcessName reconstructs the group association when a task starts
+// after restore, including a thread group whose leader has already exited.
+func (t *Task) registerProcessName() {
+	ts := t.tg.pidns.owner
+	ts.mu.RLock()
+	defer ts.mu.RUnlock()
+	leader := t.tg.leader
+	var name string
+	if leader != t {
+		name = leader.Name()
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if leader == t {
+		name = t.image.Name
+	}
+	if observer := t.processNameObserverLocked(); observer != nil {
+		observer.RegisterProcessName(uint64(ts.Root.tgids[t.tg]), name)
+	}
 }
 
 // Limits implements context.Context.Limits.
