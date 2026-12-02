@@ -78,7 +78,7 @@ func fdReadVec(fd int, bufs [][]byte, control []byte, peek bool, maxlen int64) (
 //
 // If the total length of bufs is > maxlen && truncate, fdWriteVec will do
 // a partial write and err will indicate why the message was truncated.
-func fdWriteVec(fd int, bufs [][]byte, maxlen int64, truncate bool, creds bool) (int64, int64, error) {
+func fdWriteVec(fd int, bufs [][]byte, maxlen int64, truncate bool, creds bool, rightFDs []int) (int64, int64, error) {
 	length, iovecs, intermediate, err := buildIovec(bufs, maxlen, truncate)
 	if err != nil && len(iovecs) == 0 {
 		// No partial write to do, return error immediately.
@@ -96,10 +96,11 @@ func fdWriteVec(fd int, bufs [][]byte, maxlen int64, truncate bool, creds bool) 
 		msg.Iovlen = uint64(len(iovecs))
 	}
 
+	var cmsgSlice []byte
 	if creds {
 		// We can't pass arbitrary application credentials to the host. Pass the
 		// sentry's credentials instead.
-		cmsgSlice := make([]byte, unix.CmsgSpace(unix.SizeofUcred))
+		cmsgSlice = make([]byte, unix.CmsgSpace(unix.SizeofUcred))
 		cmsg := (*unix.Cmsghdr)(unsafe.Pointer(&cmsgSlice[0]))
 		cmsg.Level = unix.SOL_SOCKET
 		cmsg.Type = unix.SCM_CREDENTIALS
@@ -121,9 +122,17 @@ func fdWriteVec(fd int, bufs [][]byte, maxlen int64, truncate bool, creds bool) 
 			return 0, length, err
 		}
 		*cmsgData = unix.Ucred{Pid: int32(pid), Uid: s.Uid, Gid: s.Gid}
-
+	}
+	if len(rightFDs) > 0 {
+		cmsgSlice = append(cmsgSlice, unix.UnixRights(rightFDs...)...)
+	}
+	if len(cmsgSlice) > 0 {
 		msg.Control = &cmsgSlice[0]
-		msg.SetControllen(cmsgLen)
+		if creds && len(rightFDs) == 0 {
+			msg.SetControllen(unix.CmsgLen(unix.SizeofUcred))
+		} else {
+			msg.SetControllen(len(cmsgSlice))
+		}
 	}
 
 	n, _, e := unix.RawSyscall(unix.SYS_SENDMSG, uintptr(fd), uintptr(unsafe.Pointer(&msg)), unix.MSG_DONTWAIT|unix.MSG_NOSIGNAL)

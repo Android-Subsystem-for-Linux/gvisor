@@ -730,6 +730,25 @@ func (fs *RightsFiles) Release(ctx context.Context) {
 	*fs = nil
 }
 
+// HostFDs returns borrowed host descriptors for rights backed by a
+// host-convertible implementation (such as eventfd). The caller must keep fs
+// alive until the descriptors have been sent over a host socket.
+func (fs *RightsFiles) HostFDs() ([]int, error) {
+	fds := make([]int, 0, len(*fs))
+	for _, f := range *fs {
+		provider, ok := f.Impl().(interface{ HostFD() (int, error) })
+		if !ok {
+			return nil, linuxerr.EINVAL
+		}
+		hostFD, err := provider.HostFD()
+		if err != nil {
+			return nil, err
+		}
+		fds = append(fds, hostFD)
+	}
+	return fds, nil
+}
+
 // rightsFDs gets up to the specified maximum number of FDs.
 func rightsFDs(t *kernel.Task, rights SCMRights, cloexec bool, max int) ([]int32, bool) {
 	files, trunc := rights.Files(t, max)

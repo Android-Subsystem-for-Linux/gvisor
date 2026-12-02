@@ -180,8 +180,17 @@ func (c *HostSender) Send(ctx context.Context, data [][]byte, controlMessages Co
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
+	var rightFDs []int
 	if controlMessages.Rights != nil {
-		return 0, false, syserr.ErrInvalidEndpointState
+		provider, ok := controlMessages.Rights.(interface{ HostFDs() ([]int, error) })
+		if !ok {
+			return 0, false, syserr.ErrInvalidEndpointState
+		}
+		var err error
+		rightFDs, err = provider.HostFDs()
+		if err != nil {
+			return 0, false, syserr.FromError(err)
+		}
 	}
 
 	if c.IsSendClosed() {
@@ -192,7 +201,7 @@ func (c *HostSender) Send(ctx context.Context, data [][]byte, controlMessages Co
 	// only as much of the message as fits in the send buffer.
 	truncate := c.stype == linux.SOCK_STREAM
 
-	n, totalLen, err := fdWriteVec(c.fd, data, c.SendMaxQueueSize(), truncate, controlMessages.Credentials != nil)
+	n, totalLen, err := fdWriteVec(c.fd, data, c.SendMaxQueueSize(), truncate, controlMessages.Credentials != nil, rightFDs)
 	if n < totalLen && err == nil {
 		// The host only returns a short write if it would otherwise
 		// block (and only for stream sockets).
