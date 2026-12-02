@@ -1043,7 +1043,6 @@ func (i *Inotify) StateFields() []string {
 		"id",
 		"queue",
 		"events",
-		"scratch",
 		"nextWatchMinusOne",
 		"watches",
 	}
@@ -1061,9 +1060,8 @@ func (i *Inotify) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveUint64(4, &i.id)
 	stateSinkObject.Save(5, &i.queue)
 	stateSinkObject.Save(6, &i.events)
-	stateSinkObject.Save(7, &i.scratch)
-	stateSinkObject.SaveInt32(8, &i.nextWatchMinusOne)
-	stateSinkObject.Save(9, &i.watches)
+	stateSinkObject.SaveInt32(7, &i.nextWatchMinusOne)
+	stateSinkObject.Save(8, &i.watches)
 }
 
 func (i *Inotify) afterLoad(context.Context) {}
@@ -1077,9 +1075,8 @@ func (i *Inotify) StateLoad(ctx context.Context, stateSourceObject state.Source)
 	stateSourceObject.LoadUint64(4, &i.id)
 	stateSourceObject.Load(5, &i.queue)
 	stateSourceObject.Load(6, &i.events)
-	stateSourceObject.Load(7, &i.scratch)
-	stateSourceObject.LoadInt32(8, &i.nextWatchMinusOne)
-	stateSourceObject.Load(9, &i.watches)
+	stateSourceObject.LoadInt32(7, &i.nextWatchMinusOne)
+	stateSourceObject.Load(8, &i.watches)
 }
 
 func (w *Watches) StateTypeName() string {
@@ -1151,10 +1148,7 @@ func (e *Event) StateTypeName() string {
 func (e *Event) StateFields() []string {
 	return []string{
 		"eventEntry",
-		"wd",
-		"mask",
-		"cookie",
-		"len",
+		"hdr",
 		"name",
 	}
 }
@@ -1165,11 +1159,8 @@ func (e *Event) beforeSave() {}
 func (e *Event) StateSave(stateSinkObject state.Sink) {
 	e.beforeSave()
 	stateSinkObject.Save(0, &e.eventEntry)
-	stateSinkObject.SaveInt32(1, &e.wd)
-	stateSinkObject.SaveUint32(2, &e.mask)
-	stateSinkObject.SaveUint32(3, &e.cookie)
-	stateSinkObject.SaveUint32(4, &e.len)
-	stateSinkObject.Save(5, &e.name)
+	stateSinkObject.Save(1, &e.hdr)
+	stateSinkObject.Save(2, &e.name)
 }
 
 func (e *Event) afterLoad(context.Context) {}
@@ -1177,11 +1168,8 @@ func (e *Event) afterLoad(context.Context) {}
 // +checklocksignore
 func (e *Event) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &e.eventEntry)
-	stateSourceObject.LoadInt32(1, &e.wd)
-	stateSourceObject.LoadUint32(2, &e.mask)
-	stateSourceObject.LoadUint32(3, &e.cookie)
-	stateSourceObject.LoadUint32(4, &e.len)
-	stateSourceObject.Load(5, &e.name)
+	stateSourceObject.Load(1, &e.hdr)
+	stateSourceObject.Load(2, &e.name)
 }
 
 func (l *landlockLayerAccess) StateTypeName() string {
