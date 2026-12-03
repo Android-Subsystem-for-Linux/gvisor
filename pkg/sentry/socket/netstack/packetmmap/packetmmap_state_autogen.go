@@ -18,6 +18,7 @@ func (m *Endpoint) StateFields() []string {
 		"rxRingBuffer",
 		"txRingBuffer",
 		"mappedBytes",
+		"closing",
 		"mode",
 		"cooked",
 		"stack",
@@ -40,16 +41,17 @@ func (m *Endpoint) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(1, &m.rxRingBuffer)
 	stateSinkObject.Save(2, &m.txRingBuffer)
 	stateSinkObject.SaveUint64(3, &m.mappedBytes)
-	stateSinkObject.SaveUint(4, (*uint)(&m.mode))
-	stateSinkObject.SaveBool(5, &m.cooked)
-	stateSinkObject.Save(6, &m.stack)
-	stateSinkObject.Save(7, &m.packetEP)
-	stateSinkObject.SaveUint32(8, &m.reserve)
-	stateSinkObject.SaveInt(9, &m.version)
-	stateSinkObject.SaveUint32(10, &m.headerLen)
-	stateSinkObject.Save(11, &m.received)
-	stateSinkObject.Save(12, &m.dropped)
-	stateSinkObject.Save(13, &m.wq)
+	stateSinkObject.SaveBool(4, &m.closing)
+	stateSinkObject.SaveUint(5, (*uint)(&m.mode))
+	stateSinkObject.SaveBool(6, &m.cooked)
+	stateSinkObject.Save(7, &m.stack)
+	stateSinkObject.Save(8, &m.packetEP)
+	stateSinkObject.SaveUint32(9, &m.reserve)
+	stateSinkObject.SaveInt(10, &m.version)
+	stateSinkObject.SaveUint32(11, &m.headerLen)
+	stateSinkObject.Save(12, &m.received)
+	stateSinkObject.Save(13, &m.dropped)
+	stateSinkObject.Save(14, &m.wq)
 }
 
 func (m *Endpoint) afterLoad(context.Context) {}
@@ -60,16 +62,17 @@ func (m *Endpoint) StateLoad(ctx context.Context, stateSourceObject state.Source
 	stateSourceObject.Load(1, &m.rxRingBuffer)
 	stateSourceObject.Load(2, &m.txRingBuffer)
 	stateSourceObject.LoadUint64(3, &m.mappedBytes)
-	stateSourceObject.LoadUint(4, (*uint)(&m.mode))
-	stateSourceObject.LoadBool(5, &m.cooked)
-	stateSourceObject.Load(6, &m.stack)
-	stateSourceObject.Load(7, &m.packetEP)
-	stateSourceObject.LoadUint32(8, &m.reserve)
-	stateSourceObject.LoadInt(9, &m.version)
-	stateSourceObject.LoadUint32(10, &m.headerLen)
-	stateSourceObject.Load(11, &m.received)
-	stateSourceObject.Load(12, &m.dropped)
-	stateSourceObject.Load(13, &m.wq)
+	stateSourceObject.LoadBool(4, &m.closing)
+	stateSourceObject.LoadUint(5, (*uint)(&m.mode))
+	stateSourceObject.LoadBool(6, &m.cooked)
+	stateSourceObject.Load(7, &m.stack)
+	stateSourceObject.Load(8, &m.packetEP)
+	stateSourceObject.LoadUint32(9, &m.reserve)
+	stateSourceObject.LoadInt(10, &m.version)
+	stateSourceObject.LoadUint32(11, &m.headerLen)
+	stateSourceObject.Load(12, &m.received)
+	stateSourceObject.Load(13, &m.dropped)
+	stateSourceObject.Load(14, &m.wq)
 }
 
 func (rb *ringBuffer) StateTypeName() string {
