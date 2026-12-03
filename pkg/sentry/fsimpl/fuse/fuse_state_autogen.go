@@ -489,6 +489,7 @@ func (i *inode) StateFields() []string {
 		"blocks",
 		"nlink",
 		"blockSize",
+		"rdev",
 	}
 }
 
@@ -525,6 +526,7 @@ func (i *inode) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(25, &i.blocks)
 	stateSinkObject.Save(26, &i.nlink)
 	stateSinkObject.Save(27, &i.blockSize)
+	stateSinkObject.Save(28, &i.rdev)
 }
 
 func (i *inode) afterLoad(context.Context) {}
@@ -559,6 +561,7 @@ func (i *inode) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(25, &i.blocks)
 	stateSourceObject.Load(26, &i.nlink)
 	stateSourceObject.Load(27, &i.blockSize)
+	stateSourceObject.Load(28, &i.rdev)
 }
 
 func (l *landlockKey) StateTypeName() string {

@@ -116,6 +116,9 @@ func (fs *filesystem) StateFields() []string {
 		"maxFilenameLen",
 		"stackDepth",
 		"landlock",
+		"creatorLandlock",
+		"landlockWorkDir",
+		"landlockDetachDeleted",
 	}
 }
 
@@ -139,6 +142,9 @@ func (fs *filesystem) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveUint64(12, &fs.maxFilenameLen)
 	stateSinkObject.SaveInt(13, &fs.stackDepth)
 	stateSinkObject.Save(14, &fs.landlock)
+	stateSinkObject.Save(15, &fs.creatorLandlock)
+	stateSinkObject.Save(16, &fs.landlockWorkDir)
+	stateSinkObject.SaveBool(17, &fs.landlockDetachDeleted)
 }
 
 func (fs *filesystem) afterLoad(context.Context) {}
@@ -160,6 +166,9 @@ func (fs *filesystem) StateLoad(ctx context.Context, stateSourceObject state.Sou
 	stateSourceObject.LoadUint64(12, &fs.maxFilenameLen)
 	stateSourceObject.LoadInt(13, &fs.stackDepth)
 	stateSourceObject.Load(14, &fs.landlock)
+	stateSourceObject.Load(15, &fs.creatorLandlock)
+	stateSourceObject.Load(16, &fs.landlockWorkDir)
+	stateSourceObject.LoadBool(17, &fs.landlockDetachDeleted)
 }
 
 func (l *layerDevNumber) StateTypeName() string {
