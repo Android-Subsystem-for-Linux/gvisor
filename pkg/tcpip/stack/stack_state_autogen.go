@@ -1311,10 +1311,11 @@ func (n *nic) beforeSave() {}
 // +checklocksignore
 func (n *nic) StateSave(stateSinkObject state.Sink) {
 	n.beforeSave()
+	nameValue := n.saveName()
+	_ = (string)(nameValue)
 	stateSinkObject.Save(0, &n.NetworkLinkEndpoint)
 	stateSinkObject.Save(1, &n.stack)
 	stateSinkObject.Save(2, &n.id)
-	stateSinkObject.SaveString(3, &n.name)
 	stateSinkObject.SaveString(4, &n.kind)
 	stateSinkObject.Save(5, &n.context)
 	stateSinkObject.SaveUint32(6, &n.minMTU)
@@ -1336,6 +1337,7 @@ func (n *nic) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(22, &n.Primary)
 	stateSinkObject.SaveBool(23, &n.experimentIPOptionEnabled)
 	stateSinkObject.SaveBool(24, &n.allowExternalIPv4LoopbackTraffic)
+	stateSinkObject.SaveValue(3, nameValue)
 }
 
 func (n *nic) afterLoad(context.Context) {}
@@ -1345,7 +1347,6 @@ func (n *nic) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &n.NetworkLinkEndpoint)
 	stateSourceObject.Load(1, &n.stack)
 	stateSourceObject.Load(2, &n.id)
-	stateSourceObject.LoadString(3, &n.name)
 	stateSourceObject.LoadString(4, &n.kind)
 	stateSourceObject.Load(5, &n.context)
 	stateSourceObject.LoadUint32(6, &n.minMTU)
@@ -1367,6 +1368,15 @@ func (n *nic) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(22, &n.Primary)
 	stateSourceObject.LoadBool(23, &n.experimentIPOptionEnabled)
 	stateSourceObject.LoadBool(24, &n.allowExternalIPv4LoopbackTraffic)
+	stateSourceObject.LoadValueTo(3, (*string)(nil), n)
+}
+
+// +checklocksignore
+func (n *nic) StateLoadValue(ctx context.Context, stateSlot int, stateValue any) {
+	switch stateSlot {
+	case 3:
+		n.loadName(ctx, stateValue.(string))
+	}
 }
 
 func (p *packetEndpointList) StateTypeName() string {
