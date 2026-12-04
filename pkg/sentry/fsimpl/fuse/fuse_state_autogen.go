@@ -629,8 +629,6 @@ func (fd *regularFileFD) StateFields() []string {
 	return []string{
 		"fileDescription",
 		"off",
-		"mappings",
-		"data",
 	}
 }
 
@@ -641,8 +639,6 @@ func (fd *regularFileFD) StateSave(stateSinkObject state.Sink) {
 	fd.beforeSave()
 	stateSinkObject.Save(0, &fd.fileDescription)
 	stateSinkObject.SaveInt64(1, &fd.off)
-	stateSinkObject.Save(2, &fd.mappings)
-	stateSinkObject.Save(3, &fd.data)
 }
 
 func (fd *regularFileFD) afterLoad(context.Context) {}
@@ -651,8 +647,6 @@ func (fd *regularFileFD) afterLoad(context.Context) {}
 func (fd *regularFileFD) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &fd.fileDescription)
 	stateSourceObject.LoadInt64(1, &fd.off)
-	stateSourceObject.Load(2, &fd.mappings)
-	stateSourceObject.Load(3, &fd.data)
 }
 
 func (l *requestList) StateTypeName() string {
