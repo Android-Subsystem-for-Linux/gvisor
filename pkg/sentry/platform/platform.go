@@ -370,6 +370,18 @@ var (
 // is SIGCHLD.
 const SignalInterrupt = linux.SIGCHLD
 
+// ProcessNameObserver is an optional address space capability for host diagnostics.
+// A groupID is the thread group ID in the root PID namespace. Implementations
+// must not block on I/O or call back into the kernel: notifications can be
+// made with task and TaskSet locks held. Register adds a group without
+// reordering or renaming one that already exists, Set creates or renames it,
+// and Remove ends the association.
+type ProcessNameObserver interface {
+	RegisterProcessName(groupID uint64, name string)
+	SetProcessName(groupID uint64, name string)
+	RemoveProcessName(groupID uint64)
+}
+
 // AddressSpace represents a virtual address space in which a Context can
 // execute.
 type AddressSpace interface {

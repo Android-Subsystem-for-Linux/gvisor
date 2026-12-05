@@ -404,6 +404,13 @@ func (t *Task) exitThreadGroup() bool {
 	t.advanceExitStateLocked(TaskExitNone, TaskExitInitiated)
 	t.tg.activeTasks--
 	last := t.tg.activeTasks == 0
+	if last {
+		t.mu.Lock()
+		if observer := t.processNameObserverLocked(); observer != nil {
+			observer.RemoveProcessName(uint64(t.tg.pidns.owner.Root.tgids[t.tg]))
+		}
+		t.mu.Unlock()
+	}
 
 	// Ensure that someone will handle the signals we can't.
 	t.setSignalMaskLocked(^linux.SignalSet(0))

@@ -295,6 +295,7 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 		oldTID = tracer.tg.pidns.tids[t]
 	}
 	t.promoteLocked()
+	groupID := uint64(t.tg.pidns.owner.Root.tgids[t.tg])
 	// "POSIX timers are not preserved (timer_create(2))." - execve(2). Handle
 	// this first since POSIX timers are protected by the signal mutex, which
 	// we're about to change. Note that we have to stop and destroy timers
@@ -422,6 +423,11 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 	t.mu.Lock()
 	oldImage := t.image
 	t.image = *r.image
+	// Keep the group's registration order: the first group of an address
+	// space stays its representative across exec.
+	if observer := t.processNameObserverLocked(); observer != nil {
+		observer.SetProcessName(groupID, t.image.Name)
+	}
 	t.mu.Unlock()
 
 	// Don't hold t.mu while calling t.image.release(), that may
