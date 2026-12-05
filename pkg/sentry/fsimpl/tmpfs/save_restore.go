@@ -81,6 +81,16 @@ func (i *inode) loadDefaultACL(_ goContext.Context, defaultACL *vfs.PosixACL) {
 	i.defaultACL.Store(defaultACL)
 }
 
+// beforeSave is called by stateify.
+func (rf *regularFile) beforeSave() {
+	rf.dataMu.RLock()
+	promoted := rf.hostMemfd != nil
+	rf.dataMu.RUnlock()
+	if promoted {
+		panic("cannot save tmpfs regularFile promoted to a host memfd")
+	}
+}
+
 // PrepareSave implements vfs.FilesystemImplSaveRestoreExtension.PrepareSave.
 func (fs *filesystem) PrepareSave(ctx context.Context, _ vfs.PrepareSaveOptions) error {
 	resourceID := fs.mf.ResourceID()
