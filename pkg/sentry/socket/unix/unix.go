@@ -19,6 +19,7 @@ package unix
 import (
 	"bytes"
 	"fmt"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -693,6 +694,36 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
 		}
 	}
 
+	if w.Control.Rights != nil {
+		var preparer transport.RightsPreparer
+		if w.To != nil {
+			preparer, _ = w.To.(transport.RightsPreparer)
+		} else {
+			preparer, _ = s.ep.(transport.RightsPreparer)
+		}
+		if preparer != nil {
+			for {
+				err := preparer.PrepareRights(t, w.Control.Rights)
+				if err == nil {
+					break
+				}
+				if (!linuxerr.Equals(linuxerr.EAGAIN, err) && err != linuxerr.ErrWouldBlock) || flags&linux.MSG_DONTWAIT != 0 {
+					return 0, syserr.FromError(err)
+				}
+				retryAt := t.Kernel().MonotonicClock().Now().Add(time.Millisecond)
+				if haveDeadline && !deadline.After(retryAt) {
+					retryAt = deadline
+				}
+				if blockErr := t.BlockWithDeadline(nil, true, retryAt); blockErr != nil && !linuxerr.Equals(linuxerr.ETIMEDOUT, blockErr) {
+					return 0, syserr.FromError(blockErr)
+				}
+				if haveDeadline && !t.Kernel().MonotonicClock().Now().Before(deadline) {
+					return 0, syserr.FromError(linuxerr.ErrWouldBlock)
+				}
+			}
+		}
+	}
+
 	// CopyInTo does not call w for an empty src, so send empty packets directly.
 	if src.NumBytes() == 0 && s.stype != linux.SOCK_STREAM {
 		n, notify, err := s.ep.SendMsg(t, [][]byte{}, w.Control, w.To)
@@ -709,9 +740,6 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
 	if err != linuxerr.ErrWouldBlock || flags&linux.MSG_DONTWAIT != 0 {
 		return int(n), syserr.FromError(err)
 	}
-
-	// Only send SCM Rights once (see net/unix/af_unix.c:unix_stream_sendmsg).
-	w.Control.Rights = nil
 
 	// We'll have to block. Register for notification and keep trying to
 	// send all the data.
