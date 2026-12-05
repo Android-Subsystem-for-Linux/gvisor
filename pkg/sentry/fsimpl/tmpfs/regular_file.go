@@ -19,11 +19,13 @@ import (
 	"io"
 	"math"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/fsmetric"
 	"gvisor.dev/gvisor/pkg/sentry/fsutil"
@@ -74,6 +76,20 @@ type regularFile struct {
 	//
 	// Protected by dataMu.
 	data fsutil.FileRangeSet
+
+	// hostMemfd, if non-nil, backs this file with a dedicated host memfd after
+	// lazy promotion via PrepareHostMemFD. Once set, it remains set until inode
+	// destruction and rf.data stays empty.
+	//
+	// Protected by dataMu.
+	hostMemfd *fsutil.MmapCachedFile `state:"nosave"`
+
+	// translateGen increments whenever Translate returns MemoryFile translations
+	// while hostMemfd == nil, letting prepareHostMemFD verify that no concurrent
+	// fault re-populated PTEs across InvalidateAll.
+	//
+	// Protected by dataMu.
+	translateGen uint64 `state:"nosave"`
 
 	// seals represents file seals on this inode.
 	//
@@ -218,6 +234,11 @@ func (rf *regularFile) growLocked(newSize uint64) error {
 	if rf.seals&linux.F_SEAL_GROW != 0 {
 		return linuxerr.EPERM
 	}
+	if rf.hostMemfd != nil {
+		if err := unix.Ftruncate(rf.hostMemfd.FD(), int64(newSize)); err != nil {
+			return err
+		}
+	}
 	rf.size.Store(newSize)
 	return nil
 }
@@ -246,6 +267,12 @@ func (rf *regularFile) truncateNoTimeUpdateLocked(newSize uint64) error {
 		rf.dataMu.Unlock()
 		return linuxerr.EPERM
 	}
+	if rf.hostMemfd != nil {
+		if err := unix.Ftruncate(rf.hostMemfd.FD(), int64(newSize)); err != nil {
+			rf.dataMu.Unlock()
+			return err
+		}
+	}
 
 	rf.size.Store(newSize)
 	rf.dataMu.Unlock()
@@ -266,9 +293,14 @@ func (rf *regularFile) truncateNoTimeUpdateLocked(newSize uint64) error {
 	// We are now guaranteed that there are no translations of truncated pages,
 	// and can remove them.
 	rf.dataMu.Lock()
-	decPages := rf.data.Truncate(newSize, rf.inode.fs.mf)
+	var decPages uint64
+	if rf.hostMemfd == nil {
+		decPages = rf.data.Truncate(newSize, rf.inode.fs.mf)
+	}
 	rf.dataMu.Unlock()
-	rf.inode.fs.unaccountPages(decPages)
+	if decPages != 0 {
+		rf.inode.fs.unaccountPages(decPages)
+	}
 	return nil
 }
 
@@ -364,6 +396,21 @@ func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.
 		optional.End = pgend
 	}
 
+	if rf.hostMemfd != nil {
+		const maxTranslateBytes = 2 << 20 // 2 MiB
+		translateRange := maxOptionalRange(required, optional, maxTranslateBytes)
+		ts := []memmap.Translation{{
+			Source: translateRange,
+			File:   rf.hostMemfd,
+			Offset: translateRange.Start,
+			Perms:  hostarch.AnyAccess,
+		}}
+		if beyondEOF {
+			return ts, &memmap.BusError{io.EOF}
+		}
+		return ts, nil
+	}
+
 	pagesToFill := rf.data.PagesToFill(required, fillRange)
 	if !rf.inode.fs.accountPages(pagesToFill) {
 		// If we can not accommodate pagesToFill pages, then retry with just
@@ -417,6 +464,9 @@ func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.
 		})
 		translatedEnd = segMR.End
 	}
+	if len(ts) > 0 {
+		rf.translateGen++
+	}
 
 	// Don't return the error returned by f.data.Fill if it occurred outside of
 	// required.
@@ -452,6 +502,12 @@ func maxOptionalRange(required, optional memmap.MappableRange, maxBytes uint64) 
 
 // MayUseHugepages implements memmap.Mappable.MayUseHugepages.
 func (rf *regularFile) MayUseHugepages() bool {
+	rf.dataMu.RLock()
+	promoted := rf.hostMemfd != nil
+	rf.dataMu.RUnlock()
+	if promoted {
+		return false
+	}
 	return rf.huge && rf.inode.fs.mf.HugepagesEnabled()
 }
 
@@ -485,9 +541,29 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 	defer f.inode.mu.Unlock()
 	end := offset + length
 	pgEnd, ok := hostarch.PageRoundUp(end)
-	if !ok {
+	if !ok || end < offset || end > math.MaxInt64 {
 		return linuxerr.EFBIG
 	}
+	f.dataMu.Lock()
+	if f.hostMemfd != nil {
+		keepSize := mode&linux.FALLOC_FL_KEEP_SIZE != 0
+		oldSize := f.size.RacyLoad()
+		if !keepSize && end > oldSize && f.seals&linux.F_SEAL_GROW != 0 {
+			f.dataMu.Unlock()
+			return linuxerr.EPERM
+		}
+		if err := unix.Fallocate(f.hostMemfd.FD(), uint32(mode), int64(offset), int64(length)); err != nil {
+			f.dataMu.Unlock()
+			return err
+		}
+		if !keepSize && end > oldSize {
+			f.size.Store(end)
+		}
+		f.dataMu.Unlock()
+		f.inode.touchCMtimeLocked()
+		return nil
+	}
+	f.dataMu.Unlock()
 	// Allocate in chunks for the following reasons:
 	// 1. Size limit may permit really large fallocate, which can take a long
 	//    time to execute on the host. This can cause watchdog to timeout and
@@ -703,7 +779,10 @@ func (fd *regularFileFD) Seek(ctx context.Context, offset int64, whence int32) (
 // ConfigureMMap implements vfs.FileDescriptionImpl.ConfigureMMap.
 func (fd *regularFileFD) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpts) error {
 	file := fd.inode().impl.(*regularFile)
-	opts.SentryOwnedContent = true
+	file.dataMu.RLock()
+	promoted := file.hostMemfd != nil
+	file.dataMu.RUnlock()
+	opts.SentryOwnedContent = !promoted
 	if file.initiallyUnlinked {
 		opts.NameMut = memmap.NameMutAnonShmem
 	}
@@ -766,6 +845,12 @@ func (rw *regularFileReadWriter) ReadToBlocks(dsts safemem.BlockSeq) (uint64, er
 	end := size
 	if rend := rw.off + dsts.NumBytes(); rend > rw.off && rend < end {
 		end = rend
+	}
+
+	if rw.file.hostMemfd != nil {
+		n, err := hostfd.Preadv2(int32(rw.file.hostMemfd.FD()), dsts.TakeFirst64(end-rw.off), int64(rw.off), 0)
+		rw.off += n
+		return n, err
 	}
 
 	var done uint64
@@ -855,6 +940,15 @@ func (rw *regularFileReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64,
 			// Truncation would result in no data being written.
 			return 0, linuxerr.EPERM
 		}
+	}
+
+	if rw.file.hostMemfd != nil {
+		n, err := hostfd.Pwritev2(int32(rw.file.hostMemfd.FD()), srcs.TakeFirst64(end-rw.off), int64(rw.off), 0)
+		rw.off += n
+		if rw.off > rw.file.size.RacyLoad() {
+			rw.file.size.Store(rw.off)
+		}
+		return n, err
 	}
 
 	// Page-aligned mr for when we need to allocate memory. RoundUp can't
@@ -1042,8 +1136,173 @@ func AddSeals(fd *vfs.FileDescription, val uint32) error {
 		}
 	}
 
+	if rf.hostMemfd != nil {
+		if hostSeals := (val &^ rf.seals) & (linux.F_SEAL_SHRINK | linux.F_SEAL_GROW); hostSeals != 0 {
+			if _, err := unix.FcntlInt(uintptr(rf.hostMemfd.FD()), linux.F_ADD_SEALS, int(hostSeals)); err != nil {
+				return err
+			}
+		}
+	}
+
 	// Seals can only be added, never removed.
 	rf.seals |= val
+	return nil
+}
+
+// PrepareHostMemFD lazily promotes a tmpfs regular file to a dedicated host
+// memfd so it can be shared with host processes over SCM_RIGHTS. It must be
+// called without mm.activeMu or tmpfs locks held.
+//
+// It returns (false, nil) if fd is not a tmpfs regular file.
+func PrepareHostMemFD(fd *vfs.FileDescription) (bool, error) {
+	f, ok := fd.Impl().(*regularFileFD)
+	if !ok {
+		return false, nil
+	}
+	rf := f.inode().impl.(*regularFile)
+	if err := rf.prepareHostMemFD(f.dentry().name); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+// HostMemFD returns the host memfd backing a promoted tmpfs regular file.
+func HostMemFD(fd *vfs.FileDescription) (int, bool) {
+	f, ok := fd.Impl().(*regularFileFD)
+	if !ok {
+		return -1, false
+	}
+	rf := f.inode().impl.(*regularFile)
+	rf.dataMu.RLock()
+	defer rf.dataMu.RUnlock()
+	if rf.hostMemfd == nil {
+		return -1, false
+	}
+	hostFD := rf.hostMemfd.FD()
+	if hostFD < 0 {
+		return -1, false
+	}
+	return hostFD, true
+}
+
+func (rf *regularFile) prepareHostMemFD(name string) error {
+	rf.dataMu.RLock()
+	promoted := rf.hostMemfd != nil
+	rf.dataMu.RUnlock()
+	if promoted {
+		return nil
+	}
+
+	rf.inode.mu.Lock()
+	defer rf.inode.mu.Unlock()
+
+	rf.dataMu.RLock()
+	promoted = rf.hostMemfd != nil
+	rf.dataMu.RUnlock()
+	if promoted {
+		return nil
+	}
+
+	if name == "" {
+		name = "tmpfs-shm"
+	} else if len(name) > 249 {
+		name = name[:249]
+	}
+	fd, err := memutil.CreateMemFD(name, linux.MFD_CLOEXEC|linux.MFD_ALLOW_SEALING)
+	if err != nil {
+		return err
+	}
+	keepFD := false
+	defer func() {
+		if !keepFD {
+			_ = unix.Close(fd)
+		}
+	}()
+
+	rf.mapsMu.Lock()
+	defer rf.mapsMu.Unlock()
+
+	const maxPromoteAttempts = 8
+	for attempt := 0; attempt < maxPromoteAttempts; attempt++ {
+		rf.dataMu.RLock()
+		if rf.hostMemfd != nil {
+			rf.dataMu.RUnlock()
+			return nil
+		}
+		gen := rf.translateGen
+		rf.dataMu.RUnlock()
+
+		// Revoke all shared mappings in executor address spaces while
+		// preserving MAP_PRIVATE CoW pages. mapsMu is held and dataMu is not,
+		// honoring the inode.mu -> mapsMu -> mm.activeMu -> dataMu lock order.
+		rf.mappings.InvalidateAll(memmap.InvalidateOpts{InvalidatePrivate: false})
+
+		rf.dataMu.Lock()
+		if rf.hostMemfd != nil {
+			rf.dataMu.Unlock()
+			return nil
+		}
+		if rf.translateGen != gen {
+			rf.dataMu.Unlock()
+			continue
+		}
+
+		size := rf.size.RacyLoad()
+		if err := unix.Ftruncate(fd, int64(size)); err != nil {
+			rf.dataMu.Unlock()
+			return err
+		}
+		if err := rf.copyDataToHostFDLocked(fd, size); err != nil {
+			rf.dataMu.Unlock()
+			return err
+		}
+		if hostSeals := rf.seals & (linux.F_SEAL_SHRINK | linux.F_SEAL_GROW); hostSeals != 0 {
+			if _, err := unix.FcntlInt(uintptr(fd), linux.F_ADD_SEALS, int(hostSeals)); err != nil {
+				rf.dataMu.Unlock()
+				return err
+			}
+		}
+
+		mcf := &fsutil.MmapCachedFile{}
+		mcf.SetFD(fd)
+		keepFD = true
+		rf.hostMemfd = mcf
+		decPages := rf.data.DropAll(rf.inode.fs.mf)
+		rf.dataMu.Unlock()
+		if decPages != 0 {
+			rf.inode.fs.unaccountPages(decPages)
+		}
+		return nil
+	}
+	return linuxerr.EAGAIN
+}
+
+// Preconditions: rf.inode.mu, rf.mapsMu, and rf.dataMu (for writing) are held.
+func (rf *regularFile) copyDataToHostFDLocked(fd int, size uint64) error {
+	for seg := rf.data.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		start := seg.Start()
+		if start >= size {
+			break
+		}
+		end := min(seg.End(), size)
+		fr := seg.FileRangeOf(memmap.MappableRange{Start: start, End: end})
+		ims, err := rf.inode.fs.mf.MapInternal(fr, hostarch.Read)
+		if err != nil {
+			return err
+		}
+		off := int64(start)
+		for !ims.IsEmpty() {
+			n, err := hostfd.Pwritev2(int32(fd), ims, off, 0)
+			off += int64(n)
+			ims = ims.DropFirst64(n)
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return io.ErrShortWrite
+			}
+		}
+	}
 	return nil
 }
 
