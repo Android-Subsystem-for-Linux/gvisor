@@ -454,6 +454,13 @@ type HostReadiness interface {
 	HostReadiness(mask waiter.EventMask) waiter.EventMask
 }
 
+// A RightsPreparer is an optional interface implemented by endpoints or senders
+// whose outgoing SCM_RIGHTS need preparation before mm.activeMu and endpoint
+// locks are acquired.
+type RightsPreparer interface {
+	PrepareRights(ctx context.Context, rights RightsControlMessage) error
+}
+
 // Address is a unix socket address.
 //
 // +stateify savable
@@ -1027,6 +1034,20 @@ func (e *baseEndpoint) RecvMsg(ctx context.Context, data [][]byte, args RecvArgs
 	}
 
 	return out, nil, nil
+}
+
+// PrepareRights implements RightsPreparer.PrepareRights.
+func (e *baseEndpoint) PrepareRights(ctx context.Context, rights RightsControlMessage) error {
+	if rights == nil {
+		return nil
+	}
+	e.Lock()
+	peer := e.peer
+	e.Unlock()
+	if p, ok := peer.(RightsPreparer); ok {
+		return p.PrepareRights(ctx, rights)
+	}
+	return nil
 }
 
 // SendMsg writes data and a control message to the endpoint's peer.
