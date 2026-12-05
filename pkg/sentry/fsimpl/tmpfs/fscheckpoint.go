@@ -67,6 +67,10 @@ type fsckptRegularFileSegment struct {
 // +checklocks:rf.inode.mu
 func (fsckptTarWriterCallbacks) writeRegularFile(ctx context.Context, rf *regularFile, hdr *tar.Header, tw *tar.Writer, _ io.Writer) error {
 	rf.dataMu.RLock()
+	if rf.hostMemfd != nil {
+		rf.dataMu.RUnlock()
+		return fmt.Errorf("cannot checkpoint tmpfs regularFile promoted to a host memfd")
+	}
 	size := rf.size.RacyLoad()
 	var data []fsckptRegularFileSegment
 	for seg := rf.data.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
