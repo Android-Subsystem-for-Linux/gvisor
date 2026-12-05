@@ -26,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/hostcpu"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/sched"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
 
@@ -488,6 +489,7 @@ func (t *Task) Priority() int {
 // Values outside of [-20, 19] are clamped to fit within the range.
 //
 // +checklocksexclude:t.mu
+// +checklocksexclude:t.tg.pidns.owner.mu
 func (t *Task) SetNiceness(n int) {
 	if n < -20 {
 		n = -20
@@ -495,9 +497,17 @@ func (t *Task) SetNiceness(n int) {
 		n = 19
 	}
 
+	ts := t.tg.pidns.owner
+	ts.mu.RLock()
+	defer ts.mu.RUnlock()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.niceness = n
+	if t.tg.leader == t && t.tg.activeTasks > 0 {
+		if observer := t.processPriorityObserverLocked(); observer != nil {
+			observer.SetProcessPriority(uint64(ts.Root.tgids[t.tg]), t.scheduler, t.niceness)
+		}
+	}
 }
 
 // SetIOPrio sets t's ioprio.
@@ -521,10 +531,19 @@ func (t *Task) GetIOPrio() int {
 // SetScheduler sets t's scheduler.
 //
 // +checklocksexclude:t.mu
+// +checklocksexclude:t.tg.pidns.owner.mu
 func (t *Task) SetScheduler(scheduler uint) {
+	ts := t.tg.pidns.owner
+	ts.mu.RLock()
+	defer ts.mu.RUnlock()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.scheduler = scheduler
+	if t.tg.leader == t && t.tg.activeTasks > 0 {
+		if observer := t.processPriorityObserverLocked(); observer != nil {
+			observer.SetProcessPriority(uint64(ts.Root.tgids[t.tg]), t.scheduler, t.niceness)
+		}
+	}
 }
 
 // GetScheduler fetches t's scheduler.
@@ -534,6 +553,52 @@ func (t *Task) GetScheduler() uint {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.scheduler
+}
+
+// +checklocksexclude:t.mu
+func (t *Task) schedulingPriority() (uint, int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.scheduler, t.niceness
+}
+
+// processPriorityObserverLocked returns the optional host priority observer.
+// The task's MM reference must remain live until the notification is queued.
+//
+// +checklocks:t.mu
+func (t *Task) processPriorityObserverLocked() platform.ProcessPriorityObserver {
+	if t.image.MemoryManager == nil {
+		return nil
+	}
+	observer, _ := t.image.MemoryManager.AddressSpace().(platform.ProcessPriorityObserver)
+	return observer
+}
+
+// registerProcessPriority reconstructs the group priority association when a
+// task starts after restore, including a thread group whose leader has exited.
+func (t *Task) registerProcessPriority() {
+	ts := t.tg.pidns.owner
+	ts.mu.RLock()
+	defer ts.mu.RUnlock()
+	if t.tg.activeTasks == 0 {
+		return
+	}
+	leader := t.tg.leader
+	var (
+		scheduler uint
+		niceness  int
+	)
+	if leader != t {
+		scheduler, niceness = leader.schedulingPriority()
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if leader == t {
+		scheduler, niceness = t.scheduler, t.niceness
+	}
+	if observer := t.processPriorityObserverLocked(); observer != nil {
+		observer.RegisterProcessPriority(uint64(ts.Root.tgids[t.tg]), scheduler, niceness)
+	}
 }
 
 // NumaPolicy returns t's current numa policy.
