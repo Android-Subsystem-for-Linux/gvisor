@@ -1696,6 +1696,9 @@ func (k *Kernel) Start() error {
 	// need to make sure we only call t.Start() once for each task. Holding the
 	// mutex for each task start may cause a nested locking error.
 	for _, t := range ts {
+		if t.runState != nil {
+			t.registerProcessName()
+		}
 		t.Start(t.ThreadID())
 	}
 	return nil
