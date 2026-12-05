@@ -46,6 +46,9 @@ func (w *EndpointWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, error) 
 	return safemem.FromVecWriterFunc{func(bufs [][]byte) (int64, error) {
 		n, notify, err := w.Endpoint.SendMsg(w.Ctx, bufs, w.Control, w.To)
 		w.Notify = notify
+		if n > 0 {
+			w.Control.Rights = nil
+		}
 		if err != nil {
 			return int64(n), err.ToError()
 		}

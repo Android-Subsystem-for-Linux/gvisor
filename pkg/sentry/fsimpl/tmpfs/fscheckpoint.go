@@ -59,8 +59,9 @@ type fsckptTarWriterCallbacks struct {
 }
 
 type fsckptRegularFile struct {
-	size uint64
-	data []fsckptRegularFileSegment
+	size     uint64
+	promoted bool
+	data     []fsckptRegularFileSegment
 }
 
 // fsckptRegularFileSegment is equivalent to fsutil.FileRangeFlatSegment, but
@@ -79,7 +80,8 @@ func (cb *fsckptTarWriterCallbacks) checkpointRegularFile(rf *regularFile) *fsck
 		rf.dataMu.RLock()
 		defer rf.dataMu.RUnlock()
 		crf = &fsckptRegularFile{
-			size: rf.size.RacyLoad(),
+			size:     rf.size.RacyLoad(),
+			promoted: rf.hostMemfd != nil,
 		}
 		for seg := rf.data.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
 			crf.data = append(crf.data, fsckptRegularFileSegment{
@@ -102,6 +104,9 @@ func (cb *fsckptTarWriterCallbacks) regularFileSize(rf *regularFile) int64 {
 // +checklocks:rf.inode.mu
 func (cb *fsckptTarWriterCallbacks) regularFileWrite(ctx context.Context, rf *regularFile, tw *tar.Writer) error {
 	crf := cb.checkpointRegularFile(rf)
+	if crf.promoted {
+		return fmt.Errorf("cannot checkpoint tmpfs regularFile promoted to a host memfd")
+	}
 	var buf [8]byte
 	binary.LittleEndian.PutUint64(buf[:], crf.size)
 	if _, err := tw.Write(buf[:]); err != nil {
