@@ -57,6 +57,21 @@ func (c *SCMRights) Release(ctx context.Context) {
 	c.FDs = nil
 }
 
+// HostRightsExporter translates guest SCM_RIGHTS control messages into host
+// file descriptors for transmission over a host Unix socket.
+type HostRightsExporter interface {
+	// PrepareRights runs before mm.activeMu or endpoint locks are acquired so
+	// implementations can prepare backing host FDs (such as promoting tmpfs
+	// files to host memfds) without lock-order inversions.
+	PrepareRights(ctx context.Context, rights RightsControlMessage) error
+
+	// ExportRights returns host file descriptors for rights while
+	// HostSender.mu is held for reading. finish, if non-nil, is called once
+	// sendmsg(2) returns, with sent reporting whether the host kernel consumed
+	// the control message.
+	ExportRights(ctx context.Context, rights RightsControlMessage) (fds []int, finish func(sent bool), err error)
+}
+
 // HostSender is an implementation of Sender and
 // Receiver. It is backed by a host fd that was imported at sentry startup.
 // This fd is shared with a hostfs inode, which retains ownership of it.
@@ -98,6 +113,9 @@ type HostSender struct {
 
 	// passcred is true if SO_PASSCRED is enabled on the host socket.
 	passcred bool
+
+	// rightsExporter optionally translates outgoing guest SCM_RIGHTS into host FDs.
+	rightsExporter HostRightsExporter `state:"nosave"`
 }
 
 // init performs initialization required for creating new
@@ -175,24 +193,50 @@ func (c *HostSender) SockType() linux.SockType {
 	return c.stype
 }
 
+// PrepareRights implements RightsPreparer.PrepareRights.
+func (c *HostSender) PrepareRights(ctx context.Context, rights RightsControlMessage) error {
+	if c.rightsExporter == nil || rights == nil {
+		return nil
+	}
+	return c.rightsExporter.PrepareRights(ctx, rights)
+}
+
 // Send implements Sender.Send.
 func (c *HostSender) Send(ctx context.Context, data [][]byte, controlMessages ControlMessages, from Address) (int64, bool, *syserr.Error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	if controlMessages.Rights != nil {
-		return 0, false, syserr.ErrInvalidEndpointState
+	if c.IsSendClosed() || c.fd < 0 {
+		return 0, false, syserr.ErrClosedForSend
 	}
 
-	if c.IsSendClosed() {
-		return 0, false, syserr.ErrClosedForSend
+	var fds []int
+	var finish func(sent bool)
+	if controlMessages.Rights != nil {
+		if c.rightsExporter == nil {
+			return 0, false, syserr.ErrInvalidEndpointState
+		}
+		var err error
+		fds, finish, err = c.rightsExporter.ExportRights(ctx, controlMessages.Rights)
+		if err != nil {
+			return 0, false, syserr.FromError(err)
+		}
 	}
 
 	// Since stream sockets don't preserve message boundaries, we can write
 	// only as much of the message as fits in the send buffer.
 	truncate := c.stype == linux.SOCK_STREAM
 
-	n, totalLen, err := fdWriteVec(c.fd, data, c.SendMaxQueueSize(), truncate, controlMessages.Credentials != nil)
+	n, totalLen, err := fdWriteVec(c.fd, data, c.SendMaxQueueSize(), truncate, controlMessages.Credentials != nil, fds)
+	if controlMessages.Rights != nil {
+		sent := n > 0 || (err == nil && c.stype != linux.SOCK_STREAM)
+		if finish != nil {
+			finish(sent)
+		}
+		if sent {
+			controlMessages.Rights.Release(ctx)
+		}
+	}
 	if n < totalLen && err == nil {
 		// The host only returns a short write if it would otherwise
 		// block (and only for stream sockets).
@@ -505,10 +549,17 @@ func (e *SCMSender) Release(ctx context.Context) {
 // be called twice because Sender is both a Receiver and
 // Sender.
 func NewSCMSender(hostFD int, queue *waiter.Queue, addr string) (*SCMSender, *syserr.Error) {
+	return NewSCMSenderWithRights(hostFD, queue, addr, nil)
+}
+
+// NewSCMSenderWithRights creates a new SCMSender backed by a host fd with an
+// optional exporter for outgoing guest SCM_RIGHTS control messages.
+func NewSCMSenderWithRights(hostFD int, queue *waiter.Queue, addr string, exporter HostRightsExporter) (*SCMSender, *syserr.Error) {
 	e := SCMSender{
 		HostSender: HostSender{
-			fd:   hostFD,
-			addr: addr,
+			fd:             hostFD,
+			addr:           addr,
+			rightsExporter: exporter,
 		},
 		queue: queue,
 	}
