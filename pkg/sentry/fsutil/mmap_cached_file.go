@@ -283,12 +283,16 @@ func (f *MmapCachedFile) forEachMappingBlockLocked(fr memmap.FileRange, write bo
 	for {
 		m, ok := f.mappings[chunkStart]
 		if !ok {
+			mapFlags := unix.MAP_SHARED
+			if !write {
+				mapFlags = unix.MAP_PRIVATE
+			}
 			addr, _, errno := unix.Syscall6(
 				unix.SYS_MMAP,
 				0,
 				uintptr(chunkSize()),
 				uintptr(prot),
-				unix.MAP_SHARED,
+				uintptr(mapFlags),
 				uintptr(fd),
 				uintptr(chunkStart))
 			if errno != 0 {
@@ -346,15 +350,17 @@ func (f *MmapCachedFile) RegenerateMappings() error {
 
 	for chunkStart, m := range f.mappings {
 		prot := unix.PROT_READ
+		mapFlags := unix.MAP_PRIVATE | unix.MAP_FIXED
 		if m.writable {
 			prot |= unix.PROT_WRITE
+			mapFlags = unix.MAP_SHARED | unix.MAP_FIXED
 		}
 		_, _, errno := unix.Syscall6(
 			unix.SYS_MMAP,
 			m.addr,
 			uintptr(chunkSize()),
 			uintptr(prot),
-			unix.MAP_SHARED|unix.MAP_FIXED,
+			uintptr(mapFlags),
 			uintptr(fd),
 			uintptr(chunkStart))
 		if errno != 0 {
