@@ -1172,6 +1172,18 @@ func (f *fileDescription) ConfigureMMap(_ context.Context, opts *memmap.MMapOpts
 	if f.inode.ftype != unix.S_IFREG {
 		return linuxerr.ENODEV
 	}
+	if !opts.Private {
+		const sealFutureWrite = 0x0010
+		if fd := f.inode.hostFD; fd >= 0 {
+			if seals, err := unix.FcntlInt(uintptr(fd), linux.F_GET_SEALS, 0); err == nil &&
+				seals&(linux.F_SEAL_WRITE|sealFutureWrite) != 0 {
+				if opts.Perms.Write {
+					return linuxerr.EPERM
+				}
+				opts.MaxPerms.Write = false
+			}
+		}
+	}
 	return vfs.GenericConfigureMMap(&f.vfsfd, f.inode, opts)
 }
 
