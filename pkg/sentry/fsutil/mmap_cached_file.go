@@ -345,6 +345,27 @@ func (f *MmapCachedFile) forEachMappingBlockLocked(fr memmap.FileRange, write bo
 	for {
 		m, ok := f.mappings[chunkStart]
 		if !ok {
+			mapFlags := unix.MAP_SHARED
+			if !write {
+				mapFlags = unix.MAP_PRIVATE
+			}
+			addr, _, errno := unix.Syscall6(
+				unix.SYS_MMAP,
+				0,
+				uintptr(chunkSize()),
+				uintptr(prot),
+				uintptr(mapFlags),
+				uintptr(fd),
+				uintptr(chunkStart))
+			if errno != 0 {
+				return errno
+			}
+			m = mapping{addr, write}
+			f.mappings[chunkStart] = m
+		} else if write && !m.writable {
+			// Read-only chunks are mapped MAP_PRIVATE so write-sealed files can be
+			// mapped read-only; upgrading to writable requires a new MAP_SHARED
+			// mapping without MAP_FIXED while keeping m.addr valid in oldMappings.
 			addr, _, errno := unix.Syscall6(
 				unix.SYS_MMAP,
 				0,
@@ -356,39 +377,8 @@ func (f *MmapCachedFile) forEachMappingBlockLocked(fr memmap.FileRange, write bo
 			if errno != 0 {
 				return errno
 			}
-			m = mapping{addr, write}
-			f.mappings[chunkStart] = m
-		} else if write && !m.writable {
-			// Upgrade permissions in place with mprotect when the existing VMA
-			// has VM_MAYWRITE. Unlike mmap with MAP_FIXED, mprotect does not
-			// unmap m.addr if it fails.
-			_, _, errno := unix.Syscall(
-				unix.SYS_MPROTECT,
-				m.addr,
-				uintptr(chunkSize()),
-				uintptr(prot))
-			if errno == unix.EACCES {
-				// m.addr may have been mapped from a read-only file description
-				// before f.fd was replaced via dup3, leaving the VMA without
-				// VM_MAYWRITE. Allocate a new writable mapping without
-				// MAP_FIXED and keep m.addr valid until all references drop.
-				var addr uintptr
-				addr, _, errno = unix.Syscall6(
-					unix.SYS_MMAP,
-					0,
-					uintptr(chunkSize()),
-					uintptr(prot),
-					unix.MAP_SHARED,
-					uintptr(fd),
-					uintptr(chunkStart))
-				if errno == 0 {
-					f.retainOldMappingLocked(chunkStart, m.addr)
-					m.addr = addr
-				}
-			}
-			if errno != 0 {
-				return errno
-			}
+			f.retainOldMappingLocked(chunkStart, m.addr)
+			m.addr = addr
 			m.writable = true
 			f.mappings[chunkStart] = m
 		}
@@ -450,15 +440,17 @@ func (f *MmapCachedFile) RegenerateMappings(newFD int, replaceFD func() error) e
 	}
 	for chunkStart, m := range f.mappings {
 		prot := unix.PROT_READ
+		mapFlags := unix.MAP_PRIVATE
 		if m.writable {
 			prot |= unix.PROT_WRITE
+			mapFlags = unix.MAP_SHARED
 		}
 		addr, _, errno := unix.Syscall6(
 			unix.SYS_MMAP,
 			0,
 			uintptr(chunkSize()),
 			uintptr(prot),
-			unix.MAP_SHARED,
+			uintptr(mapFlags),
 			uintptr(newFD),
 			uintptr(chunkStart))
 		if errno != 0 {
