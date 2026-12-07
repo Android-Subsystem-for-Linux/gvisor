@@ -1364,40 +1364,6 @@ func (t *TCPRACKState) StateLoad(ctx context.Context, stateSourceObject state.So
 	stateSourceObject.Load(9, &t.RTTSeq)
 }
 
-func (t *TCPEndpointID) StateTypeName() string {
-	return "pkg/tcpip/transport/tcp.TCPEndpointID"
-}
-
-func (t *TCPEndpointID) StateFields() []string {
-	return []string{
-		"LocalPort",
-		"LocalAddress",
-		"RemotePort",
-		"RemoteAddress",
-	}
-}
-
-func (t *TCPEndpointID) beforeSave() {}
-
-// +checklocksignore
-func (t *TCPEndpointID) StateSave(stateSinkObject state.Sink) {
-	t.beforeSave()
-	stateSinkObject.SaveUint16(0, &t.LocalPort)
-	stateSinkObject.Save(1, &t.LocalAddress)
-	stateSinkObject.SaveUint16(2, &t.RemotePort)
-	stateSinkObject.Save(3, &t.RemoteAddress)
-}
-
-func (t *TCPEndpointID) afterLoad(context.Context) {}
-
-// +checklocksignore
-func (t *TCPEndpointID) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.LoadUint16(0, &t.LocalPort)
-	stateSourceObject.Load(1, &t.LocalAddress)
-	stateSourceObject.LoadUint16(2, &t.RemotePort)
-	stateSourceObject.Load(3, &t.RemoteAddress)
-}
-
 func (t *TCPFastRecoveryState) StateTypeName() string {
 	return "pkg/tcpip/transport/tcp.TCPFastRecoveryState"
 }
@@ -1995,7 +1961,6 @@ func init() {
 	state.RegisterNoHooks((*rtt)(nil))
 	state.RegisterNoHooks((*TCPCubicState)(nil))
 	state.RegisterNoHooks((*TCPRACKState)(nil))
-	state.RegisterNoHooks((*TCPEndpointID)(nil))
 	state.RegisterNoHooks((*TCPFastRecoveryState)(nil))
 	state.RegisterNoHooks((*TCPReceiverState)(nil))
 	state.RegisterNoHooks((*TCPRTTState)(nil))

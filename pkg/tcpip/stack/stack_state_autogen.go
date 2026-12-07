@@ -104,7 +104,6 @@ func (a *addressState) StateFields() []string {
 	return []string{
 		"addressableEndpointState",
 		"addr",
-		"subnet",
 		"temporary",
 		"refs",
 		"kind",
@@ -120,12 +119,11 @@ func (a *addressState) StateSave(stateSinkObject state.Sink) {
 	a.beforeSave()
 	stateSinkObject.Save(0, &a.addressableEndpointState)
 	stateSinkObject.Save(1, &a.addr)
-	stateSinkObject.Save(2, &a.subnet)
-	stateSinkObject.SaveBool(3, &a.temporary)
-	stateSinkObject.Save(4, &a.refs)
-	stateSinkObject.SaveInt(5, (*int)(&a.kind))
-	stateSinkObject.SaveInt(6, (*int)(&a.configType))
-	stateSinkObject.Save(7, &a.lifetimes)
+	stateSinkObject.SaveBool(2, &a.temporary)
+	stateSinkObject.Save(3, &a.refs)
+	stateSinkObject.SaveInt(4, (*int)(&a.kind))
+	stateSinkObject.SaveInt(5, (*int)(&a.configType))
+	stateSinkObject.Save(6, &a.lifetimes)
 }
 
 func (a *addressState) afterLoad(context.Context) {}
@@ -134,12 +132,11 @@ func (a *addressState) afterLoad(context.Context) {}
 func (a *addressState) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &a.addressableEndpointState)
 	stateSourceObject.Load(1, &a.addr)
-	stateSourceObject.Load(2, &a.subnet)
-	stateSourceObject.LoadBool(3, &a.temporary)
-	stateSourceObject.Load(4, &a.refs)
-	stateSourceObject.LoadInt(5, (*int)(&a.kind))
-	stateSourceObject.LoadInt(6, (*int)(&a.configType))
-	stateSourceObject.Load(7, &a.lifetimes)
+	stateSourceObject.LoadBool(2, &a.temporary)
+	stateSourceObject.Load(3, &a.refs)
+	stateSourceObject.LoadInt(4, (*int)(&a.kind))
+	stateSourceObject.LoadInt(5, (*int)(&a.configType))
+	stateSourceObject.Load(6, &a.lifetimes)
 }
 
 func (p *bridgePort) StateTypeName() string {
@@ -1943,10 +1940,8 @@ func (t *TransportEndpointID) StateTypeName() string {
 
 func (t *TransportEndpointID) StateFields() []string {
 	return []string{
-		"LocalPort",
-		"LocalAddress",
-		"RemotePort",
-		"RemoteAddress",
+		"Local",
+		"Remote",
 	}
 }
 
@@ -1955,20 +1950,16 @@ func (t *TransportEndpointID) beforeSave() {}
 // +checklocksignore
 func (t *TransportEndpointID) StateSave(stateSinkObject state.Sink) {
 	t.beforeSave()
-	stateSinkObject.SaveUint16(0, &t.LocalPort)
-	stateSinkObject.Save(1, &t.LocalAddress)
-	stateSinkObject.SaveUint16(2, &t.RemotePort)
-	stateSinkObject.Save(3, &t.RemoteAddress)
+	stateSinkObject.Save(0, &t.Local)
+	stateSinkObject.Save(1, &t.Remote)
 }
 
 func (t *TransportEndpointID) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (t *TransportEndpointID) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.LoadUint16(0, &t.LocalPort)
-	stateSourceObject.Load(1, &t.LocalAddress)
-	stateSourceObject.LoadUint16(2, &t.RemotePort)
-	stateSourceObject.Load(3, &t.RemoteAddress)
+	stateSourceObject.Load(0, &t.Local)
+	stateSourceObject.Load(1, &t.Remote)
 }
 
 func (n *NetworkPacketInfo) StateTypeName() string {
