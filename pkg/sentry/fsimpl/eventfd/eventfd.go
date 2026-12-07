@@ -18,6 +18,9 @@ package eventfd
 import (
 	"fmt"
 	"math"
+	"os"
+	"strconv"
+	"strings"
 	"sync"
 
 	"golang.org/x/sys/unix"
@@ -76,6 +79,12 @@ type EventFileDescription struct {
 	// consumed by afterLoad while ordinary Sentry execution is excluded.
 	// checklocks cannot express this checkpoint-owned lifecycle phase.
 	hostfdState [8]byte
+
+	// hostIOMu serializes non-blocking readiness checks and host I/O on
+	// imported (!sentryOwnedHostfd) eventfds so concurrent guest callers
+	// cannot race between poll and a blocking read/write without holding mu
+	// across syscalls or user-memory copies.
+	hostIOMu sync.Mutex `state:"nosave"`
 }
 
 var _ vfs.FileDescriptionImpl = (*EventFileDescription)(nil)
@@ -206,10 +215,26 @@ func (efd *EventFileDescription) Write(ctx context.Context, src usermem.IOSequen
 	return 8, nil
 }
 
-// +checklocks:efd.mu
-func (efd *EventFileDescription) hostReadLocked(ctx context.Context, dst usermem.IOSequence) error {
+func (efd *EventFileDescription) hostRead(ctx context.Context, fd int, imported bool, dst usermem.IOSequence) error {
 	var buf [8]byte
-	if _, err := unix.Read(efd.hostfd, buf[:]); err != nil {
+	if imported {
+		efd.hostIOMu.Lock()
+		// Imported host eventfds may be shared with host peers that expect a
+		// blocking open file description, so serialize readiness checks with
+		// reads instead of mutating O_NONBLOCK on hostfd.
+		if fdnotifier.NonBlockingPoll(int32(fd), waiter.ReadableEvents)&waiter.ReadableEvents == 0 {
+			efd.hostIOMu.Unlock()
+			return linuxerr.ErrWouldBlock
+		}
+		_, err := unix.Read(fd, buf[:])
+		efd.hostIOMu.Unlock()
+		if err != nil {
+			if err == unix.EWOULDBLOCK {
+				return linuxerr.ErrWouldBlock
+			}
+			return err
+		}
+	} else if _, err := unix.Read(fd, buf[:]); err != nil {
 		if err == unix.EWOULDBLOCK {
 			return linuxerr.ErrWouldBlock
 		}
@@ -223,9 +248,10 @@ func (efd *EventFileDescription) hostReadLocked(ctx context.Context, dst usermem
 // +checklocksexclude:efd.queue.mu
 func (efd *EventFileDescription) read(ctx context.Context, dst usermem.IOSequence) error {
 	efd.mu.Lock()
-	if efd.hostfd >= 0 {
-		defer efd.mu.Unlock()
-		return efd.hostReadLocked(ctx, dst)
+	if fd := efd.hostfd; fd >= 0 {
+		imported := !efd.sentryOwnedHostfd
+		efd.mu.Unlock()
+		return efd.hostRead(ctx, fd, imported, dst)
 	}
 
 	// We can't complete the read if the value is currently zero.
@@ -280,6 +306,23 @@ func (efd *EventFileDescription) write(ctx context.Context, src usermem.IOSequen
 	return efd.Signal(val)
 }
 
+func hostEventFDCount(fd int) (uint64, bool) {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/self/fdinfo/%d", fd))
+	if err != nil {
+		return 0, false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if rest, ok := strings.CutPrefix(line, "eventfd-count:"); ok {
+			val, err := strconv.ParseUint(strings.TrimSpace(rest), 16, 64)
+			if err == nil {
+				return val, true
+			}
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
 // Signal is an internal function to signal the event fd.
 //
 // +checklocksexclude:efd.mu
@@ -291,7 +334,25 @@ func (efd *EventFileDescription) Signal(val uint64) error {
 
 	efd.mu.Lock()
 	if fd := efd.hostfd; fd >= 0 {
+		imported := !efd.sentryOwnedHostfd
 		efd.mu.Unlock()
+		if imported {
+			efd.hostIOMu.Lock()
+			defer efd.hostIOMu.Unlock()
+			if val > 0 {
+				if fdnotifier.NonBlockingPoll(int32(fd), waiter.WritableEvents)&waiter.WritableEvents == 0 {
+					return linuxerr.ErrWouldBlock
+				}
+				// POLLOUT on eventfd only guarantees room for +1; inspect the
+				// counter before larger writes so an overflowing write cannot
+				// block the sentry on a shared blocking host FD.
+				if val > 1 {
+					if count, ok := hostEventFDCount(fd); ok && val > math.MaxUint64-1-count {
+						return linuxerr.ErrWouldBlock
+					}
+				}
+			}
+		}
 		return hostWrite(fd, val)
 	}
 
