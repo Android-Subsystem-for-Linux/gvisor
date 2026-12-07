@@ -95,7 +95,7 @@ func (conn *connection) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(32, &conn.noAccess)
 	stateSinkObject.Save(33, &conn.noFlush)
 	stateSinkObject.SaveBool(34, &conn.noOpen)
-	stateSinkObject.SaveBool(35, &conn.noCreate)
+	stateSinkObject.Save(35, &conn.noCreate)
 	stateSinkObject.SaveValue(3, initializedChanValue)
 	stateSinkObject.SaveValue(5, fullQueueChValue)
 }
@@ -135,7 +135,7 @@ func (conn *connection) StateLoad(ctx context.Context, stateSourceObject state.S
 	stateSourceObject.Load(32, &conn.noAccess)
 	stateSourceObject.Load(33, &conn.noFlush)
 	stateSourceObject.LoadBool(34, &conn.noOpen)
-	stateSourceObject.LoadBool(35, &conn.noCreate)
+	stateSourceObject.Load(35, &conn.noCreate)
 	stateSourceObject.LoadValueTo(3, (*bool)(nil), conn)
 	stateSourceObject.LoadValueTo(5, (*int)(nil), conn)
 	stateSourceObject.AfterLoadTo(conn)
