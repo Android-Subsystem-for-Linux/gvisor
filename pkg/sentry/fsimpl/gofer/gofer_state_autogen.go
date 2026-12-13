@@ -232,6 +232,7 @@ func (fs *filesystem) StateFields() []string {
 		"lastIno",
 		"savedDentryRW",
 		"savedDeletedOpenDentries",
+		"savedHostBoundSockets",
 		"released",
 	}
 }
@@ -254,7 +255,8 @@ func (fs *filesystem) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(10, &fs.lastIno)
 	stateSinkObject.Save(11, &fs.savedDentryRW)
 	stateSinkObject.Save(12, &fs.savedDeletedOpenDentries)
-	stateSinkObject.Save(13, &fs.released)
+	stateSinkObject.Save(13, &fs.savedHostBoundSockets)
+	stateSinkObject.Save(14, &fs.released)
 }
 
 // +checklocksignore
@@ -272,7 +274,8 @@ func (fs *filesystem) StateLoad(ctx context.Context, stateSourceObject state.Sou
 	stateSourceObject.Load(10, &fs.lastIno)
 	stateSourceObject.Load(11, &fs.savedDentryRW)
 	stateSourceObject.Load(12, &fs.savedDeletedOpenDentries)
-	stateSourceObject.Load(13, &fs.released)
+	stateSourceObject.Load(13, &fs.savedHostBoundSockets)
+	stateSourceObject.Load(14, &fs.released)
 	stateSourceObject.AfterLoadTo(fs)
 }
 
