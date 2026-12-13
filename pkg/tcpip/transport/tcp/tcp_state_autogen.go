@@ -1133,7 +1133,6 @@ func (s *sender) StateFields() []string {
 		"minRTO",
 		"maxRTO",
 		"maxRetries",
-		"gso",
 		"state",
 		"cc",
 		"rc",
@@ -1162,13 +1161,12 @@ func (s *sender) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(11, &s.minRTO)
 	stateSinkObject.Save(12, &s.maxRTO)
 	stateSinkObject.SaveUint32(13, &s.maxRetries)
-	stateSinkObject.SaveBool(14, &s.gso)
-	stateSinkObject.Save(15, &s.state)
-	stateSinkObject.Save(16, &s.cc)
-	stateSinkObject.Save(17, &s.rc)
-	stateSinkObject.SaveBool(18, &s.spuriousRecovery)
-	stateSinkObject.SaveUint32(19, &s.retransmitTS)
-	stateSinkObject.SaveBool(20, &s.startCork)
+	stateSinkObject.Save(14, &s.state)
+	stateSinkObject.Save(15, &s.cc)
+	stateSinkObject.Save(16, &s.rc)
+	stateSinkObject.SaveBool(17, &s.spuriousRecovery)
+	stateSinkObject.SaveUint32(18, &s.retransmitTS)
+	stateSinkObject.SaveBool(19, &s.startCork)
 }
 
 func (s *sender) afterLoad(context.Context) {}
@@ -1189,13 +1187,12 @@ func (s *sender) StateLoad(ctx context.Context, stateSourceObject state.Source) 
 	stateSourceObject.Load(11, &s.minRTO)
 	stateSourceObject.Load(12, &s.maxRTO)
 	stateSourceObject.LoadUint32(13, &s.maxRetries)
-	stateSourceObject.LoadBool(14, &s.gso)
-	stateSourceObject.Load(15, &s.state)
-	stateSourceObject.Load(16, &s.cc)
-	stateSourceObject.Load(17, &s.rc)
-	stateSourceObject.LoadBool(18, &s.spuriousRecovery)
-	stateSourceObject.LoadUint32(19, &s.retransmitTS)
-	stateSourceObject.LoadBool(20, &s.startCork)
+	stateSourceObject.Load(14, &s.state)
+	stateSourceObject.Load(15, &s.cc)
+	stateSourceObject.Load(16, &s.rc)
+	stateSourceObject.LoadBool(17, &s.spuriousRecovery)
+	stateSourceObject.LoadUint32(18, &s.retransmitTS)
+	stateSourceObject.LoadBool(19, &s.startCork)
 }
 
 func (wl *protectedWriteList) StateTypeName() string {
