@@ -19,6 +19,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
@@ -43,13 +44,17 @@ type CustomSysfs struct {
 	DevChar map[string]string
 }
 
+// +stateify savable
 type dynamicFile struct {
 	kernfs.DynamicBytesFile
-	gen DynamicContent
+	gen DynamicContent `state:"nosave"`
 }
 
 // Generate implements vfs.DynamicBytesSource.Generate.
 func (f *dynamicFile) Generate(ctx context.Context, buf *bytes.Buffer) error {
+	if f.gen == nil {
+		return linuxerr.ENODEV
+	}
 	return f.gen(ctx, buf)
 }
 
@@ -64,19 +69,26 @@ func (fs *filesystem) newDynamicFile(ctx context.Context, creds *auth.Credential
 	return f
 }
 
+func putInode(ctx context.Context, entries map[string]kernfs.Inode, name string, inode kernfs.Inode) {
+	if old, ok := entries[name]; ok {
+		old.DecRef(ctx)
+	}
+	entries[name] = inode
+}
+
 func (fs *filesystem) buildCustomDir(ctx context.Context, creds *auth.Credentials, d *CustomDir) kernfs.Inode {
 	entries := make(map[string]kernfs.Inode, len(d.Dirs)+len(d.Files)+len(d.Dynamic)+len(d.Symlinks))
 	for name, content := range d.Files {
-		entries[name] = fs.newStaticFile(ctx, creds, defaultSysMode, content)
+		putInode(ctx, entries, name, fs.newStaticFile(ctx, creds, defaultSysMode, content))
 	}
 	for name, gen := range d.Dynamic {
-		entries[name] = fs.newDynamicFile(ctx, creds, defaultSysMode, gen)
+		putInode(ctx, entries, name, fs.newDynamicFile(ctx, creds, defaultSysMode, gen))
 	}
 	for name, target := range d.Symlinks {
-		entries[name] = kernfs.NewStaticSymlink(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), target)
+		putInode(ctx, entries, name, kernfs.NewStaticSymlink(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), target))
 	}
 	for name, sub := range d.Dirs {
-		entries[name] = fs.buildCustomDir(ctx, creds, sub)
+		putInode(ctx, entries, name, fs.buildCustomDir(ctx, creds, sub))
 	}
 	return fs.newDir(ctx, creds, defaultSysDirMode, entries)
 }
@@ -91,15 +103,15 @@ func (fs *filesystem) applyCustomSysfs(
 		return
 	}
 	for name, d := range custom.Devices {
-		devicesSub[name] = fs.buildCustomDir(ctx, creds, d)
+		putInode(ctx, devicesSub, name, fs.buildCustomDir(ctx, creds, d))
 	}
 	for name, d := range custom.Class {
-		classSub[name] = fs.buildCustomDir(ctx, creds, d)
+		putInode(ctx, classSub, name, fs.buildCustomDir(ctx, creds, d))
 	}
 	for name, d := range custom.Bus {
-		busSub[name] = fs.buildCustomDir(ctx, creds, d)
+		putInode(ctx, busSub, name, fs.buildCustomDir(ctx, creds, d))
 	}
 	for name, target := range custom.DevChar {
-		devCharSub[name] = kernfs.NewStaticSymlink(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), target)
+		putInode(ctx, devCharSub, name, kernfs.NewStaticSymlink(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), target))
 	}
 }

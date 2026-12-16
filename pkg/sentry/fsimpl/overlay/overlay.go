@@ -1124,6 +1124,7 @@ func (d *dentry) checkDropLocked(ctx context.Context) {
 	// deleted. Note that overlayfs never calls VFS.InvalidateDentry(), so
 	// d.vfsd.IsDead() indicates that d was deleted.
 	if !d.vfsd.IsDead() && d.watches.Size() > 0 {
+		d.uncacheLocked()
 		return
 	}
 
@@ -1172,7 +1173,8 @@ func (d *dentry) uncacheLocked() {
 }
 
 // evictLocked removes the least recently released cached dentry and destroys
-// it unless it regained references. Destroying it may cache its parent.
+// it unless it regained references or has active inotify watches. Destroying
+// it may cache its parent.
 //
 // Preconditions:
 //   - fs.renameMu must be locked for writing.
@@ -1180,7 +1182,7 @@ func (d *dentry) uncacheLocked() {
 func (fs *filesystem) evictLocked(ctx context.Context) {
 	victim := fs.cachedTail
 	victim.uncacheLocked()
-	if victim.refs.Load() == 0 {
+	if victim.refs.Load() == 0 && (victim.vfsd.IsDead() || victim.watches.Size() == 0) {
 		victim.destroyLocked(ctx)
 	}
 }

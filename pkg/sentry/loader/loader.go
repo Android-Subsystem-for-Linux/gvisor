@@ -341,6 +341,8 @@ func loadExecutable(ctx context.Context, args LoadArgs, wds *wouldDumpState) (re
 					defer file.DecRef(ctx)
 					args.File = file
 				} else {
+					// Refresh the traversal limit for the interpreter.
+					*args.RemainingTraversals = linux.MaxSymlinkTraversals
 					args.File = nil
 				}
 				continue

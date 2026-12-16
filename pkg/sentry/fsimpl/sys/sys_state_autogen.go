@@ -471,6 +471,31 @@ func (ef *errorFile) StateLoad(ctx context.Context, stateSourceObject state.Sour
 	stateSourceObject.LoadInt32(1, &ef.errno)
 }
 
+func (f *dynamicFile) StateTypeName() string {
+	return "pkg/sentry/fsimpl/sys.dynamicFile"
+}
+
+func (f *dynamicFile) StateFields() []string {
+	return []string{
+		"DynamicBytesFile",
+	}
+}
+
+func (f *dynamicFile) beforeSave() {}
+
+// +checklocksignore
+func (f *dynamicFile) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.Save(0, &f.DynamicBytesFile)
+}
+
+func (f *dynamicFile) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *dynamicFile) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &f.DynamicBytesFile)
+}
+
 func init() {
 	state.RegisterStruct((*dirRefs)(nil))
 	state.RegisterNoHooks((*kcovInode)(nil))
@@ -486,4 +511,5 @@ func init() {
 	state.RegisterNoHooks((*staticFile)(nil))
 	state.RegisterNoHooks((*hostFile)(nil))
 	state.RegisterNoHooks((*errorFile)(nil))
+	state.RegisterNoHooks((*dynamicFile)(nil))
 }
