@@ -363,7 +363,8 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 		if err != nil {
 			newFDTable.DecRef(t)
 			r.image.release(t)
-			return t.doSyscallError(err)
+			t.PrepareGroupExit(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+			return (*runExit)(nil)
 		}
 		var value [8]byte
 		binary.LittleEndian.PutUint64(value[:], uint64(fd))
@@ -371,7 +372,8 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 		if _, err := m.CopyOut(t, r.image.execFDValueAddr, value[:], usermem.IOOpts{}); err != nil {
 			newFDTable.DecRef(t)
 			r.image.release(t)
-			return t.doSyscallError(err)
+			t.PrepareGroupExit(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+			return (*runExit)(nil)
 		}
 		auxv := m.Auxv()
 		for i := range auxv {
@@ -383,6 +385,7 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 		m.SetAuxv(auxv)
 		r.image.execFD.DecRef(t)
 		r.image.execFD = nil
+		r.image.execFDValueAddr = 0
 	}
 	t.mu.Lock()
 	t.fdTable = newFDTable
@@ -424,6 +427,11 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 	t.creds.Store(r.newCreds)
 	t.mu.Lock()
 	oldImage := t.image
+	if oldImage.MemoryManager != nil && oldImage.MemoryManager != r.image.MemoryManager {
+		if oldObserver := t.processNameObserverLocked(); oldObserver != nil {
+			oldObserver.RemoveProcessName(groupID)
+		}
+	}
 	t.image = *r.image
 	// Keep the group's registration order: the first group of an address
 	// space stays its representative across exec.

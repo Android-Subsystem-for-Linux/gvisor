@@ -1526,7 +1526,14 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	}
 
 	needRecreateWhiteouts := false
+	needRecreateTargetWhiteout := false
 	cleanupRecreateWhiteouts := func() {
+		if needRecreateTargetWhiteout {
+			whiteoutPop := fs.whiteoutPop(newParent.upperVD, newName)
+			if err := fs.createWhiteout(ctx, vfsObj, &whiteoutPop); err != nil && !linuxerr.Equals(linuxerr.EEXIST, err) {
+				panic(fmt.Sprintf("unrecoverable overlayfs inconsistency: failed to recreate deleted whiteout after RenameAt failure: %v", err))
+			}
+		}
 		if !needRecreateWhiteouts {
 			return
 		}
@@ -1588,6 +1595,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 				vfsObj.AbortRenameDentry(&handle, &renamed.vfsd, replacedVFSD)
 				return err
 			}
+			needRecreateTargetWhiteout = true
 		}
 	} else if !exchange && replacedLayer == lookupLayerUpperWhiteout && fs.opts.OCIWhiteouts {
 		// An OCI-format whiteout does not occupy newName, so rename on the
@@ -1597,6 +1605,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 			vfsObj.AbortRenameDentry(&handle, &renamed.vfsd, replacedVFSD)
 			return err
 		}
+		needRecreateTargetWhiteout = true
 	}
 
 	// Clear the RENAME_NOREPLACE flag. We already verified above that replaced

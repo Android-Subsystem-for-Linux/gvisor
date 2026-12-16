@@ -206,16 +206,15 @@ func (efd *EventFileDescription) Write(ctx context.Context, src usermem.IOSequen
 	return 8, nil
 }
 
-// +checklocks:efd.mu
-func (efd *EventFileDescription) hostReadLocked(ctx context.Context, dst usermem.IOSequence) error {
+func hostRead(ctx context.Context, fd int, imported bool, dst usermem.IOSequence) error {
 	// Imported host eventfds may be shared with host peers that expect a
 	// blocking open file description, so check readiness before reading instead
 	// of mutating O_NONBLOCK on hostfd.
-	if !efd.sentryOwnedHostfd && fdnotifier.NonBlockingPoll(int32(efd.hostfd), waiter.ReadableEvents)&waiter.ReadableEvents == 0 {
+	if imported && fdnotifier.NonBlockingPoll(int32(fd), waiter.ReadableEvents)&waiter.ReadableEvents == 0 {
 		return linuxerr.ErrWouldBlock
 	}
 	var buf [8]byte
-	if _, err := unix.Read(efd.hostfd, buf[:]); err != nil {
+	if _, err := unix.Read(fd, buf[:]); err != nil {
 		if err == unix.EWOULDBLOCK {
 			return linuxerr.ErrWouldBlock
 		}
@@ -229,9 +228,10 @@ func (efd *EventFileDescription) hostReadLocked(ctx context.Context, dst usermem
 // +checklocksexclude:efd.queue.mu
 func (efd *EventFileDescription) read(ctx context.Context, dst usermem.IOSequence) error {
 	efd.mu.Lock()
-	if efd.hostfd >= 0 {
-		defer efd.mu.Unlock()
-		return efd.hostReadLocked(ctx, dst)
+	if fd := efd.hostfd; fd >= 0 {
+		imported := !efd.sentryOwnedHostfd
+		efd.mu.Unlock()
+		return hostRead(ctx, fd, imported, dst)
 	}
 
 	// We can't complete the read if the value is currently zero.

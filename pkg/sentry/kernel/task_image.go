@@ -56,9 +56,10 @@ type TaskImage struct {
 	// fs/exec.c:would_dump().
 	NotDumpable bool
 
-	// These are consumed before the new image becomes runnable.
-	execFD          *vfs.FileDescription `state:"nosave"`
-	execFDValueAddr hostarch.Addr        `state:"nosave"`
+	// These are consumed before the new image becomes runnable, but may be
+	// held across siblingExitStop during save/restore.
+	execFD          *vfs.FileDescription
+	execFDValueAddr hostarch.Addr
 }
 
 // release releases all resources held by the TaskImage. release is called by
@@ -74,6 +75,7 @@ func (image *TaskImage) release(ctx context.Context) {
 		image.execFD.DecRef(ctx)
 		image.execFD = nil
 	}
+	image.execFDValueAddr = 0
 	image.fu = nil
 }
 
