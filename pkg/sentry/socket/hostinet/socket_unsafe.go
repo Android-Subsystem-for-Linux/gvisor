@@ -250,6 +250,9 @@ func (s *Socket) GetPeerName(t *kernel.Task) (linux.SockAddr, uint32, *syserr.Er
 	if errno != 0 {
 		return nil, 0, syserr.FromError(errno)
 	}
+	if orig := s.getRedirectedPeer(); len(orig) > 0 {
+		return socket.UnmarshalSockAddr(s.family, orig), uint32(len(orig)), nil
+	}
 	return socket.UnmarshalSockAddr(s.family, addr), addrlen, nil
 }
 
