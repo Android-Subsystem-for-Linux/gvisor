@@ -1698,6 +1698,7 @@ func (k *Kernel) Start() error {
 	for _, t := range ts {
 		if t.runState != nil {
 			t.registerProcessName()
+			t.registerProcessPriority()
 		}
 		t.Start(t.ThreadID())
 	}

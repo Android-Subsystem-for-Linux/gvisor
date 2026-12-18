@@ -385,6 +385,32 @@ type ProcessNameObserver interface {
 	RemoveProcessName(groupID uint64)
 }
 
+// ProcessPriorityObserver is an optional address space capability for
+// forwarding guest process scheduling demotions to the host. A groupID is the
+// thread group ID in the root PID namespace, and nice is a non-negative
+// demotion offset in [0, 19]. Implementations must not block on I/O or call
+// back into the kernel: notifications can be made with task and TaskSet locks
+// held. Register adds a group without overwriting one that already exists, Set
+// creates or updates it, and Remove ends the association.
+type ProcessPriorityObserver interface {
+	RegisterProcessPriority(groupID uint64, nice int)
+	SetProcessPriority(groupID uint64, nice int)
+	RemoveProcessPriority(groupID uint64)
+}
+
+// DemotionNice maps a guest Linux scheduling policy and niceness onto a
+// non-negative host demotion offset in [0, 19] (strictly demote-only).
+func DemotionNice(scheduler uint, niceness int) int {
+	switch scheduler {
+	case linux.SCHED_IDLE:
+		return 19
+	case linux.SCHED_BATCH:
+		return min(max(niceness, 5), 19)
+	default:
+		return min(max(niceness, 0), 19)
+	}
+}
+
 // AddressSpace represents a virtual address space in which a Context can
 // execute.
 type AddressSpace interface {

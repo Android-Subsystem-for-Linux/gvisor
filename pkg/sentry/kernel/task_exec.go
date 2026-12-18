@@ -431,12 +431,18 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 		if oldObserver := t.processNameObserverLocked(); oldObserver != nil {
 			oldObserver.RemoveProcessName(groupID)
 		}
+		if oldObserver := t.processPriorityObserverLocked(); oldObserver != nil {
+			oldObserver.RemoveProcessPriority(groupID)
+		}
 	}
 	t.image = *r.image
 	// Keep the group's registration order: the first group of an address
 	// space stays its representative across exec.
 	if observer := t.processNameObserverLocked(); observer != nil {
 		observer.SetProcessName(groupID, t.image.Name)
+	}
+	if observer := t.processPriorityObserverLocked(); observer != nil {
+		observer.SetProcessPriority(groupID, t.demotionNiceLocked())
 	}
 	t.mu.Unlock()
 
