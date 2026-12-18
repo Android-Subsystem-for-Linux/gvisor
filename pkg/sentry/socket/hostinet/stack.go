@@ -24,7 +24,9 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/log"
@@ -48,6 +50,31 @@ var defaultSendBufSize = inet.TCPBufferSize{
 	Max:     4194304,
 }
 
+// InterfaceProvider supplies host network interface, address, and route views
+// when the default netlink queries are unavailable (e.g. restricted Android
+// app sandboxes).
+type InterfaceProvider interface {
+	Interfaces() (map[int32]inet.Interface, error)
+	InterfaceAddrs() (map[int32][]inet.InterfaceAddr, error)
+	Routes() ([]inet.Route, error)
+}
+
+// AddrRewriter optionally rewrites outbound peer sockaddrs and restores
+// inbound sender sockaddrs on hostinet sockets.
+type AddrRewriter interface {
+	RewriteOutbound(family, stype int, dst []byte) ([]byte, bool)
+	RestoreInbound(family, stype int, src []byte) ([]byte, bool)
+}
+
+// SocketBinder optionally binds outbound host sockets to a target host network
+// before connecting or sending. isConnect distinguishes connect(2) (where
+// AF_UNSPEC disconnects a UDP socket) from sendmsg(2)/sendto(2). boundNet
+// caches the most recently bound network handle on the socket so steady-state
+// calls can skip redundant bindings.
+type SocketBinder interface {
+	BindOutbound(family, fd int, dst []byte, isConnect bool, boundNet *atomicbitops.Uint64) error
+}
+
 // Stack implements inet.Stack for host sockets. Most fields are derived from
 // the host network configuration.
 //
@@ -65,7 +92,28 @@ type Stack struct {
 	netSNMPFile     *os.File `state:"nosave"`
 	// allowedSocketTypes is the list of allowed socket types
 	allowedSocketTypes []AllowedSocketType `state:"nosave"`
+	provider           InterfaceProvider   `state:"nosave"`
+	rewriter           AddrRewriter        `state:"nosave"`
+	binder             SocketBinder        `state:"nosave"`
 	ipv6KeepAddrOnDown bool
+}
+
+// SetInterfaceProvider installs an optional provider for host interface,
+// address, and route queries.
+func (s *Stack) SetInterfaceProvider(p InterfaceProvider) {
+	s.provider = p
+}
+
+// SetAddrRewriter installs an optional outbound/inbound sockaddr rewriter for
+// sockets created on this stack.
+func (s *Stack) SetAddrRewriter(r AddrRewriter) {
+	s.rewriter = r
+}
+
+// SetSocketBinder installs an optional outbound socket binder for sockets
+// created on this stack.
+func (s *Stack) SetSocketBinder(b SocketBinder) {
+	s.binder = b
 }
 
 // Destroy implements inet.Stack.Destroy.
@@ -92,6 +140,9 @@ func (s *Stack) Configure(allowRawSockets bool) error {
 	}
 	s.allowRawSockets = allowRawSockets
 	if _, err := os.Stat("/proc/net/if_inet6"); err == nil {
+		s.supportsIPv6 = true
+	} else if fd, err := unix.Socket(unix.AF_INET6, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0); err == nil {
+		_ = unix.Close(fd)
 		s.supportsIPv6 = true
 	}
 
@@ -120,10 +171,12 @@ func (s *Stack) Configure(allowRawSockets bool) error {
 		log.Warningf("Failed to read if TCP SACK if enabled, setting to true")
 	}
 
-	if f, err := os.Open("/proc/net/dev"); err != nil {
-		log.Warningf("Failed to open /proc/net/dev: %v", err)
-	} else {
-		s.netDevFile = f
+	if s.provider == nil {
+		if f, err := os.Open("/proc/net/dev"); err != nil {
+			log.Warningf("Failed to open /proc/net/dev: %v", err)
+		} else {
+			s.netDevFile = f
+		}
 	}
 
 	if f, err := os.Open("/proc/net/snmp"); err != nil {
@@ -208,6 +261,14 @@ func readPortRangeFile(filename string) ([2]uint16, error) {
 
 // Interfaces implements inet.Stack.Interfaces.
 func (s *Stack) Interfaces() map[int32]inet.Interface {
+	if s.provider != nil {
+		ifs, err := s.provider.Interfaces()
+		if err != nil {
+			log.Warningf("could not get host interface: %v", err)
+			return nil
+		}
+		return ifs
+	}
 	ifs, err := getInterfaces()
 	if err != nil {
 		log.Warningf("could not get host interface: %v", err)
@@ -236,6 +297,14 @@ func (*Stack) RemoveInterface(ctx context.Context, idx int32) error {
 
 // InterfaceAddrs implements inet.Stack.InterfaceAddrs.
 func (s *Stack) InterfaceAddrs() map[int32][]inet.InterfaceAddr {
+	if s.provider != nil {
+		addrs, err := s.provider.InterfaceAddrs()
+		if err != nil {
+			log.Warningf("failed to get host interface addresses: %v", err)
+			return nil
+		}
+		return addrs
+	}
 	addrs, err := getInterfaceAddrs()
 	if err != nil {
 		log.Warningf("failed to get host interface addresses: %v", err)
@@ -407,7 +476,7 @@ func (s *Stack) Statistics(stat any, arg string) error {
 
 	switch stat.(type) {
 	case *inet.StatDev:
-		if s.netDevFile == nil {
+		if s.provider != nil || s.netDevFile == nil {
 			return nil
 		}
 		rawLine = getLine(s.netDevFile, arg, false /* with no header */)
@@ -457,7 +526,15 @@ func (s *Stack) Statistics(stat any, arg string) error {
 
 // RouteTable implements inet.Stack.RouteTable.
 func (s *Stack) RouteTable() []inet.Route {
-	routes, err := getRoutes()
+	var (
+		routes []inet.Route
+		err    error
+	)
+	if s.provider != nil {
+		routes, err = s.provider.Routes()
+	} else {
+		routes, err = getRoutes()
+	}
 	if err != nil {
 		log.Warningf("failed to get routes: %v", err)
 		return nil
