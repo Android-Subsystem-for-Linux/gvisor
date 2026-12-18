@@ -156,11 +156,31 @@ type Socket struct {
 
 	// savedListener is set by beforeSave if this socket is listening.
 	savedListener *listenerState
+
+	rewriter         AddrRewriter `state:"nosave"`
+	redirectedPeerMu sync.Mutex   `state:"nosave"`
+	redirectedPeer   []byte       `state:"nosave"`
+}
+
+func (s *Socket) canRewrite() bool {
+	return s.rewriter != nil && (s.protocol == 0 || s.protocol == unix.IPPROTO_TCP || s.protocol == unix.IPPROTO_UDP)
+}
+
+func (s *Socket) setRedirectedPeer(addr []byte) {
+	s.redirectedPeerMu.Lock()
+	s.redirectedPeer = addr
+	s.redirectedPeerMu.Unlock()
+}
+
+func (s *Socket) getRedirectedPeer() []byte {
+	s.redirectedPeerMu.Lock()
+	defer s.redirectedPeerMu.Unlock()
+	return s.redirectedPeer
 }
 
 var _ = socket.Socket(&Socket{})
 
-func newSocket(t *kernel.Task, family int, stype linux.SockType, protocol int, fd int, flags uint32) (*vfs.FileDescription, *syserr.Error) {
+func newSocket(t *kernel.Task, family int, stype linux.SockType, protocol int, fd int, flags uint32, rewriter AddrRewriter) (*vfs.FileDescription, *syserr.Error) {
 	mnt := t.Kernel().SocketMount()
 	d := sockfs.NewDentry(t, mnt)
 	defer d.DecRef(t)
@@ -170,6 +190,7 @@ func newSocket(t *kernel.Task, family int, stype linux.SockType, protocol int, f
 		stype:    stype,
 		protocol: protocol,
 		fd:       fd,
+		rewriter: rewriter,
 	}
 	s.LockFD.Init(&vfs.FileLocks{})
 	if err := fdnotifier.AddFD(int32(fd), &s.queue); err != nil {
@@ -342,7 +363,7 @@ func (p *socketProvider) Socket(t *kernel.Task, stypeflags linux.SockType, proto
 	if err != nil {
 		return nil, syserr.FromError(err)
 	}
-	return newSocket(t, p.family, stype, protocol, fd, uint32(stypeflags&unix.SOCK_NONBLOCK))
+	return newSocket(t, p.family, stype, protocol, fd, uint32(stypeflags&unix.SOCK_NONBLOCK), stack.rewriter)
 }
 
 // Pair implements socket.Provider.Pair.
@@ -428,9 +449,25 @@ func (s *Socket) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr
 		sockaddr = sockaddr[:sizeofSockaddr]
 	}
 
-	_, _, errno := unix.Syscall(unix.SYS_CONNECT, uintptr(s.fd), uintptr(firstBytePtr(sockaddr)), uintptr(len(sockaddr)))
+	target := sockaddr
+	var redirected []byte
+	if len(sockaddr) > 0 && s.canRewrite() {
+		if rw, ok := s.rewriter.RewriteOutbound(s.family, int(s.stype), sockaddr); ok {
+			target = rw
+			origLen := min(len(sockaddr), len(rw))
+			redirected = append([]byte(nil), sockaddr[:origLen]...)
+		}
+	}
+
+	_, _, errno := unix.Syscall(unix.SYS_CONNECT, uintptr(s.fd), uintptr(firstBytePtr(target)), uintptr(len(target)))
 	if errno == 0 {
+		s.setRedirectedPeer(redirected)
 		return nil
+	}
+	if errno == unix.EINPROGRESS {
+		// Record redirectedPeer immediately so an interrupted blocking connect
+		// (EINTR) that finishes asynchronously still reports the original peer.
+		s.setRedirectedPeer(redirected)
 	}
 	// The host socket is always non-blocking, so we expect connect to
 	// return EINPROGRESS. If we are emulating a blocking socket, we will
@@ -460,9 +497,11 @@ func (s *Socket) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr
 
 	val, err := unix.GetsockoptInt(s.fd, unix.SOL_SOCKET, unix.SO_ERROR)
 	if err != nil {
+		s.setRedirectedPeer(nil)
 		return syserr.FromError(err)
 	}
 	if val != 0 {
+		s.setRedirectedPeer(nil)
 		return syserr.FromError(unix.Errno(uintptr(val)))
 	}
 
@@ -477,8 +516,9 @@ func (s *Socket) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr
 	// connect() call to fail. So we must kick Linux to update the socket
 	// to state CONNECTED, which we can do by calling connect() a second
 	// time ourselves.
-	_, _, errno = unix.Syscall(unix.SYS_CONNECT, uintptr(s.fd), uintptr(firstBytePtr(sockaddr)), uintptr(len(sockaddr)))
+	_, _, errno = unix.Syscall(unix.SYS_CONNECT, uintptr(s.fd), uintptr(firstBytePtr(target)), uintptr(len(target)))
 	if errno != 0 && errno != unix.EALREADY {
+		s.setRedirectedPeer(nil)
 		return syserr.FromError(translateIOSyscallError(errno))
 	}
 	return nil
@@ -534,7 +574,7 @@ func (s *Socket) Accept(t *kernel.Task, peerRequested bool, flags int, blocking 
 		kfd  int32
 		kerr error
 	)
-	f, err := newSocket(t, s.family, s.stype, s.protocol, fd, uint32(flags&unix.SOCK_NONBLOCK))
+	f, err := newSocket(t, s.family, s.stype, s.protocol, fd, uint32(flags&unix.SOCK_NONBLOCK), s.rewriter)
 	if err != nil {
 		_ = unix.Close(fd)
 		return 0, nil, 0, err
@@ -719,6 +759,11 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 	// senderAddrBuf in those cases.
 	var senderAddr linux.SockAddr
 	if senderRequested && len(senderAddrBuf) > 0 {
+		if s.canRewrite() {
+			if restored, ok := s.rewriter.RestoreInbound(s.family, int(s.stype), senderAddrBuf); ok {
+				senderAddrBuf = restored
+			}
+		}
 		senderAddr = socket.UnmarshalSockAddr(s.family, senderAddrBuf)
 	}
 
@@ -848,6 +893,12 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
 
 	if s.isOversizedPing(src.NumBytes()) {
 		return 0, syserr.ErrMessageTooLong
+	}
+
+	if len(to) > 0 && s.canRewrite() {
+		if rw, ok := s.rewriter.RewriteOutbound(s.family, int(s.stype), to); ok {
+			to = rw
+		}
 	}
 
 	// If the src is zero-length, call SENDTO directly with a null buffer in
