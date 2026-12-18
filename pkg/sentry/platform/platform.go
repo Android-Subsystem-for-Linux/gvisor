@@ -384,6 +384,20 @@ type ProcessNameObserver interface {
 	RemoveProcessName(groupID uint64)
 }
 
+// ProcessPriorityObserver is an optional address space capability for
+// observing guest thread-group scheduling policy and niceness changes. A
+// groupID is the thread group ID in the root PID namespace, scheduler is a
+// Linux SCHED_* policy constant, and niceness is the guest nice value in
+// [-20, 19]. Implementations must not block on I/O or call back into the
+// kernel: notifications can be made with task and TaskSet locks held.
+// Register adds a group without overwriting one that already exists, Set
+// creates or updates it, and Remove ends the association.
+type ProcessPriorityObserver interface {
+	RegisterProcessPriority(groupID uint64, scheduler uint, niceness int)
+	SetProcessPriority(groupID uint64, scheduler uint, niceness int)
+	RemoveProcessPriority(groupID uint64)
+}
+
 // AddressSpace represents a virtual address space in which a Context can
 // execute.
 type AddressSpace interface {
