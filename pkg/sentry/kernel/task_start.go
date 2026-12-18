@@ -75,6 +75,9 @@ type TaskConfig struct {
 	// Niceness is the niceness of the new task.
 	Niceness int
 
+	// Scheduler is the scheduling policy of the new task.
+	Scheduler uint
+
 	// NetworkNamespace is the network namespace to be used for the new task.
 	NetworkNamespace *inet.Namespace
 
@@ -271,6 +274,7 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 		allowedCPUMask:  cfg.AllowedCPUMask.Copy(),
 		ioUsage:         &usage.IO{},
 		niceness:        cfg.Niceness,
+		scheduler:       cfg.Scheduler,
 		utsns:           cfg.UTSNamespace,
 		ipcns:           cfg.IPCNamespace,
 		cgroupns:        cfg.CgroupNamespace,
@@ -471,8 +475,12 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 	// other pieces to be initialized as the task is used the context.
 	t.p = cfg.Kernel.Platform.NewContext(t.AsyncContext())
 	if isFirstTask {
+		groupID := uint64(ts.Root.tgids[tg])
 		if observer := t.processNameObserverLocked(); observer != nil {
-			observer.RegisterProcessName(uint64(ts.Root.tgids[tg]), t.image.Name)
+			observer.RegisterProcessName(groupID, t.image.Name)
+		}
+		if observer := t.processPriorityObserverLocked(); observer != nil {
+			observer.RegisterProcessPriority(groupID, t.demotionNiceLocked())
 		}
 	}
 	t.mu.Unlock()
