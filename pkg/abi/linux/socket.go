@@ -18,6 +18,7 @@ import (
 	"structs"
 
 	"gvisor.dev/gvisor/pkg/marshal"
+	"gvisor.dev/gvisor/pkg/marshal/primitive"
 )
 
 // Address families, from linux/socket.h.
@@ -475,6 +476,21 @@ func (s *SockAddrInet6) implementsSockAddr()   {}
 func (s *SockAddrLink) implementsSockAddr()    {}
 func (s *SockAddrUnix) implementsSockAddr()    {}
 func (s *SockAddrNetlink) implementsSockAddr() {}
+
+// RawSockAddr wraps an arbitrary pre-encoded struct sockaddr byte slice for
+// out-of-tree socket families.
+type RawSockAddr struct {
+	primitive.ByteSlice
+}
+
+var _ SockAddr = (*RawSockAddr)(nil)
+
+func (*RawSockAddr) implementsSockAddr() {}
+
+// NewRawSockAddr returns a SockAddr backed by raw.
+func NewRawSockAddr(raw []byte) *RawSockAddr {
+	return &RawSockAddr{ByteSlice: primitive.ByteSlice(raw)}
+}
 
 // Linger is struct linger, from include/linux/socket.h.
 //
