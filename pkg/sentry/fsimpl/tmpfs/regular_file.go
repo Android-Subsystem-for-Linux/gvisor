@@ -1281,14 +1281,16 @@ func (rf *regularFile) prepareHostMemFD(name string) error {
 			rf.dataMu.Unlock()
 			return err
 		}
-		hostSealMask := uint32(linux.F_SEAL_SHRINK | linux.F_SEAL_GROW | linux.F_SEAL_SEAL)
-		if rf.writableMappingPages == 0 {
-			hostSealMask |= linux.F_SEAL_WRITE
-		}
-		if hostSeals := rf.seals & hostSealMask; hostSeals != 0 {
-			if _, err := unix.FcntlInt(uintptr(fd), linux.F_ADD_SEALS, int(hostSeals)); err != nil {
-				rf.dataMu.Unlock()
-				return err
+		if rf.memfd {
+			hostSealMask := uint32(linux.F_SEAL_SHRINK | linux.F_SEAL_GROW | linux.F_SEAL_SEAL)
+			if rf.writableMappingPages == 0 {
+				hostSealMask |= linux.F_SEAL_WRITE
+			}
+			if hostSeals := rf.seals & hostSealMask; hostSeals != 0 {
+				if _, err := unix.FcntlInt(uintptr(fd), linux.F_ADD_SEALS, int(hostSeals)); err != nil {
+					rf.dataMu.Unlock()
+					return err
+				}
 			}
 		}
 
