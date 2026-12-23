@@ -26,6 +26,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/log"
@@ -65,6 +66,15 @@ type AddrRewriter interface {
 	RestoreInbound(family, stype int, src []byte) ([]byte, bool)
 }
 
+// SocketBinder optionally binds outbound host sockets to a target host network
+// before connecting or sending. isConnect distinguishes connect(2) (where
+// AF_UNSPEC disconnects a UDP socket) from sendmsg(2)/sendto(2). boundNet
+// caches the most recently bound network handle on the socket so steady-state
+// calls can skip redundant bindings.
+type SocketBinder interface {
+	BindOutbound(family, fd int, dst []byte, isConnect bool, boundNet *atomicbitops.Uint64) error
+}
+
 // Stack implements inet.Stack for host sockets. Most fields are derived from
 // the host network configuration.
 //
@@ -84,6 +94,7 @@ type Stack struct {
 	allowedSocketTypes []AllowedSocketType `state:"nosave"`
 	provider           InterfaceProvider   `state:"nosave"`
 	rewriter           AddrRewriter        `state:"nosave"`
+	binder             SocketBinder        `state:"nosave"`
 	ipv6KeepAddrOnDown bool
 }
 
@@ -97,6 +108,12 @@ func (s *Stack) SetInterfaceProvider(p InterfaceProvider) {
 // sockets created on this stack.
 func (s *Stack) SetAddrRewriter(r AddrRewriter) {
 	s.rewriter = r
+}
+
+// SetSocketBinder installs an optional outbound socket binder for sockets
+// created on this stack.
+func (s *Stack) SetSocketBinder(b SocketBinder) {
+	s.binder = b
 }
 
 // Destroy implements inet.Stack.Destroy.

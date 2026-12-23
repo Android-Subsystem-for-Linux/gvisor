@@ -157,9 +157,11 @@ type Socket struct {
 	// savedListener is set by beforeSave if this socket is listening.
 	savedListener *listenerState
 
-	rewriter         AddrRewriter `state:"nosave"`
-	redirectedPeerMu sync.Mutex   `state:"nosave"`
-	redirectedPeer   []byte       `state:"nosave"`
+	rewriter         AddrRewriter        `state:"nosave"`
+	binder           SocketBinder        `state:"nosave"`
+	boundNet         atomicbitops.Uint64 `state:"nosave"`
+	redirectedPeerMu sync.Mutex          `state:"nosave"`
+	redirectedPeer   []byte              `state:"nosave"`
 }
 
 func (s *Socket) canRewrite() bool {
@@ -180,7 +182,7 @@ func (s *Socket) getRedirectedPeer() []byte {
 
 var _ = socket.Socket(&Socket{})
 
-func newSocket(t *kernel.Task, family int, stype linux.SockType, protocol int, fd int, flags uint32, rewriter AddrRewriter) (*vfs.FileDescription, *syserr.Error) {
+func newSocket(t *kernel.Task, family int, stype linux.SockType, protocol int, fd int, flags uint32, rewriter AddrRewriter, binder SocketBinder) (*vfs.FileDescription, *syserr.Error) {
 	mnt := t.Kernel().SocketMount()
 	d := sockfs.NewDentry(t, mnt)
 	defer d.DecRef(t)
@@ -191,6 +193,7 @@ func newSocket(t *kernel.Task, family int, stype linux.SockType, protocol int, f
 		protocol: protocol,
 		fd:       fd,
 		rewriter: rewriter,
+		binder:   binder,
 	}
 	s.LockFD.Init(&vfs.FileLocks{})
 	if err := fdnotifier.AddFD(int32(fd), &s.queue); err != nil {
@@ -363,7 +366,7 @@ func (p *socketProvider) Socket(t *kernel.Task, stypeflags linux.SockType, proto
 	if err != nil {
 		return nil, syserr.FromError(err)
 	}
-	return newSocket(t, p.family, stype, protocol, fd, uint32(stypeflags&unix.SOCK_NONBLOCK), stack.rewriter)
+	return newSocket(t, p.family, stype, protocol, fd, uint32(stypeflags&unix.SOCK_NONBLOCK), stack.rewriter, stack.binder)
 }
 
 // Pair implements socket.Provider.Pair.
@@ -456,6 +459,11 @@ func (s *Socket) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr
 			target = rw
 			origLen := min(len(sockaddr), len(rw))
 			redirected = append([]byte(nil), sockaddr[:origLen]...)
+		}
+	}
+	if len(target) > 0 && s.binder != nil {
+		if err := s.binder.BindOutbound(s.family, s.fd, target, true, &s.boundNet); err != nil {
+			return syserr.FromError(err)
 		}
 	}
 
@@ -574,7 +582,7 @@ func (s *Socket) Accept(t *kernel.Task, peerRequested bool, flags int, blocking 
 		kfd  int32
 		kerr error
 	)
-	f, err := newSocket(t, s.family, s.stype, s.protocol, fd, uint32(flags&unix.SOCK_NONBLOCK), s.rewriter)
+	f, err := newSocket(t, s.family, s.stype, s.protocol, fd, uint32(flags&unix.SOCK_NONBLOCK), s.rewriter, s.binder)
 	if err != nil {
 		_ = unix.Close(fd)
 		return 0, nil, 0, err
@@ -898,6 +906,11 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
 	if len(to) > 0 && s.canRewrite() {
 		if rw, ok := s.rewriter.RewriteOutbound(s.family, int(s.stype), to); ok {
 			to = rw
+		}
+	}
+	if len(to) > 0 && s.binder != nil {
+		if err := s.binder.BindOutbound(s.family, s.fd, to, false, &s.boundNet); err != nil {
+			return 0, syserr.FromError(err)
 		}
 	}
 
