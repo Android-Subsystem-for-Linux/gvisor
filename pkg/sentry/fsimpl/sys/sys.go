@@ -235,13 +235,19 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 
 	fs.addDMIDirs(ctx, creds, classSub, devicesSub)
 	fs.applyCustomSysfs(ctx, creds, customSysfs, devicesSub, classSub, busSub, devCharSub)
+	var devChar kernfs.Inode
+	if customSysfs != nil && customSysfs.DevCharProvider != nil {
+		devChar = fs.newDynamicDir(ctx, creds, defaultSysDirMode, devCharSub, customSysfs.DevCharProvider, nil, 0)
+	} else {
+		devChar = fs.newDir(ctx, creds, defaultSysDirMode, devCharSub)
+	}
 	root := fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
 		"block": fs.newDir(ctx, creds, defaultSysDirMode, nil),
 		"bus":   fs.newDir(ctx, creds, defaultSysDirMode, busSub),
 		"class": fs.newDir(ctx, creds, defaultSysDirMode, classSub),
 		"dev": fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
 			"block": fs.newDir(ctx, creds, defaultSysDirMode, nil),
-			"char":  fs.newDir(ctx, creds, defaultSysDirMode, devCharSub),
+			"char":  devChar,
 		}),
 		"devices":  fs.newDir(ctx, creds, defaultSysDirMode, devicesSub),
 		"firmware": fs.newDir(ctx, creds, defaultSysDirMode, nil),
