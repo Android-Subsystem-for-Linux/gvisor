@@ -15,6 +15,13 @@
 // Package version holds the kernel versioning information.
 package version
 
+import (
+	"fmt"
+	"strings"
+
+	"gvisor.dev/gvisor/pkg/abi/linux"
+)
+
 const (
 	// LinuxSysname is the OS name advertised by gVisor.
 	LinuxSysname = "Linux"
@@ -56,4 +63,15 @@ func LinuxRelease() string {
 // be called during early boot.
 func UseRDMARelease() {
 	release = rdmaRelease
+}
+
+// SetRelease overrides the Linux release string advertised by gVisor. It must
+// only be called during early boot before any kernel or procfs mount is
+// created.
+func SetRelease(r string) error {
+	if len(r) == 0 || len(r) > linux.UTSLen || strings.ContainsAny(r, "\x00\r\n") {
+		return fmt.Errorf("invalid Linux release %q", r)
+	}
+	release = r
+	return nil
 }
