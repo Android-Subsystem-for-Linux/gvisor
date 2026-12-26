@@ -285,6 +285,9 @@ func (c *Context64) Width() uint {
 
 // mmapRand returns a random adjustment for randomizing an mmap layout.
 func mmapRand(max uint64) hostarch.Addr {
+	if max == 0 {
+		return 0
+	}
 	return hostarch.Addr(rand.Int63n(int64(max))).RoundDown()
 }
 
@@ -319,16 +322,26 @@ func (c *Context64) NewMmapLayout(min, max hostarch.Addr, r *limits.LimitSet) (M
 		defaultDir = MmapBottomUp
 	}
 
-	topDownMin := max - gap - maxMmapRand64
+	topDownMax := max - gap
+	if topDownMax < min || max/3 < min {
+		return MmapLayout{}, unix.EINVAL
+	}
 	maxRand := maxMmapRand64
-	if topDownMin < preferredTopDownBaseMin {
+	if topDownMax < preferredTopDownBaseMin+maxRand {
 		// Try to keep TopDownBase above preferredTopDownBaseMin by
-		// shrinking maxRand.
-		maxAdjust := maxRand - minMmapRand64
-		needAdjust := preferredTopDownBaseMin - topDownMin
-		if needAdjust <= maxAdjust {
-			maxRand -= needAdjust
+		// shrinking maxRand, clamping at minMmapRand64 on constrained
+		// address windows.
+		if topDownMax > preferredTopDownBaseMin+minMmapRand64 {
+			maxRand = topDownMax - preferredTopDownBaseMin
+		} else {
+			maxRand = minMmapRand64
 		}
+	}
+	if avail := topDownMax - min; maxRand > avail {
+		maxRand = avail
+	}
+	if avail := max - max/3; maxRand > avail {
+		maxRand = avail
 	}
 
 	rnd := mmapRand(uint64(maxRand))
@@ -356,7 +369,8 @@ func (c *Context64) NewMmapLayout(min, max hostarch.Addr, r *limits.LimitSet) (M
 // PIELoadAddress implements Context.PIELoadAddress.
 func (c *Context64) PIELoadAddress(l MmapLayout) hostarch.Addr {
 	base := preferredPIELoadAddr
-	max, ok := base.AddLength(uint64(maxMmapRand64))
+	pieRand := maxMmapRand64
+	max, ok := base.AddLength(uint64(pieRand))
 	if !ok {
 		panic(fmt.Sprintf("preferredPIELoadAddr %#x too large", base))
 	}
@@ -364,12 +378,16 @@ func (c *Context64) PIELoadAddress(l MmapLayout) hostarch.Addr {
 	if max > l.MaxAddr {
 		// preferredPIELoadAddr won't fit; fall back to the standard
 		// Linux behavior of 2/3 of TopDownBase. TSAN won't like this.
-		//
-		// Don't bother trying to shrink the randomization for now.
 		base = l.TopDownBase / 3 * 2
+		if l.MaxAddr < preferredTopDownBaseMin {
+			pieRand = minMmapRand64
+		}
+		if avail := l.TopDownBase - base; pieRand > avail {
+			pieRand = avail
+		}
 	}
 
-	return base + mmapRand(uint64(maxMmapRand64))
+	return base + mmapRand(uint64(pieRand))
 }
 
 // PtracePeekUser implements Context.PtracePeekUser.
