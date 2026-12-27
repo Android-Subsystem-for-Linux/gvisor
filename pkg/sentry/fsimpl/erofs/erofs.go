@@ -56,7 +56,9 @@ const Name = "erofs"
 
 // Mount option names for EROFS.
 const (
-	moptImageFD = "ifd"
+	moptImageFD     = "ifd"
+	moptImageOffset = "ioff"
+	moptImageSize   = "isize"
 )
 
 // FilesystemType implements vfs.FilesystemType.
@@ -148,13 +150,24 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	if err != nil {
 		return nil, nil, err
 	}
-
 	f := os.NewFile(uintptr(fd), "EROFS image file")
-	image, err := erofs.OpenImage(f)
+	fileCu := cleanup.Make(func() { f.Close() })
+	defer fileCu.Clean()
+
+	ioff, err := getInt64FromMountOptionsMap(ctx, mopts, moptImageOffset)
 	if err != nil {
-		f.Close()
 		return nil, nil, err
 	}
+	isize, err := getInt64FromMountOptionsMap(ctx, mopts, moptImageSize)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	image, err := erofs.OpenImageRange(f, ioff, isize)
+	if err != nil {
+		return nil, nil, err
+	}
+	fileCu.Release()
 	imageCu := cleanup.Make(func() { image.Close() })
 	defer imageCu.Clean()
 
@@ -233,6 +246,21 @@ func getFDFromMountOptionsMap(ctx context.Context, mopts map[string]string) (int
 	}
 
 	return ifd, nil
+}
+
+func getInt64FromMountOptionsMap(ctx context.Context, mopts map[string]string, key string) (int64, error) {
+	raw, ok := mopts[key]
+	if !ok {
+		return 0, nil
+	}
+	delete(mopts, key)
+
+	val, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || val < 0 {
+		ctx.Warningf("erofs.getInt64FromMountOptionsMap: invalid %s: %s=%s", key, key, raw)
+		return 0, linuxerr.EINVAL
+	}
+	return val, nil
 }
 
 func shouldUseReadForIO(ctx context.Context, imageFD int) (bool, error) {

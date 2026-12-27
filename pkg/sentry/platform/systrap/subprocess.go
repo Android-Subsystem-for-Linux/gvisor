@@ -1116,6 +1116,12 @@ func (s *subprocess) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRa
 	if err != nil {
 		return err
 	}
+	offset := fr.Start
+	if bo, ok := f.(interface{ BaseOffset() uint64 }); ok {
+		if offset += bo.BaseOffset(); offset < fr.Start {
+			return unix.EINVAL
+		}
+	}
 	var flags int
 	if precommit {
 		flags |= unix.MAP_POPULATE
@@ -1127,7 +1133,7 @@ func (s *subprocess) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRa
 		arch.SyscallArgument{Value: uintptr(at.Prot())},
 		arch.SyscallArgument{Value: uintptr(flags | unix.MAP_SHARED | unix.MAP_FIXED)},
 		arch.SyscallArgument{Value: uintptr(fd)},
-		arch.SyscallArgument{Value: uintptr(fr.Start)})
+		arch.SyscallArgument{Value: uintptr(offset)})
 	return err
 }
 
