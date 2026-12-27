@@ -40,6 +40,7 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/gomaxprocs"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -56,7 +57,9 @@ const Name = "erofs"
 
 // Mount option names for EROFS.
 const (
-	moptImageFD = "ifd"
+	moptImageFD     = "ifd"
+	moptImageOffset = "ioff"
+	moptImageSize   = "isize"
 )
 
 // FilesystemType implements vfs.FilesystemType.
@@ -148,13 +151,24 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	if err != nil {
 		return nil, nil, err
 	}
-
 	f := os.NewFile(uintptr(fd), "EROFS image file")
-	image, err := erofs.OpenImage(f)
+	fileCu := cleanup.Make(func() { f.Close() })
+	defer fileCu.Clean()
+
+	ioff, err := getInt64FromMountOptionsMap(ctx, mopts, moptImageOffset)
 	if err != nil {
-		f.Close()
 		return nil, nil, err
 	}
+	isize, err := getInt64FromMountOptionsMap(ctx, mopts, moptImageSize)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	image, err := erofs.OpenImageRange(f, ioff, isize)
+	if err != nil {
+		return nil, nil, err
+	}
+	fileCu.Release()
 	imageCu := cleanup.Make(func() { image.Close() })
 	defer imageCu.Clean()
 
@@ -164,10 +178,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		return nil, nil, linuxerr.EINVAL
 	}
 
-	useReadForIO, err := shouldUseReadForIO(ctx, fd)
-	if err != nil {
-		return nil, nil, err
-	}
+	useReadForIO := shouldUseReadForIO(fd)
 
 	memoryFile := pgalloc.MemoryFileFromContext(ctx)
 	if memoryFile == nil {
@@ -235,17 +246,32 @@ func getFDFromMountOptionsMap(ctx context.Context, mopts map[string]string) (int
 	return ifd, nil
 }
 
-func shouldUseReadForIO(ctx context.Context, imageFD int) (bool, error) {
+func getInt64FromMountOptionsMap(ctx context.Context, mopts map[string]string, key string) (int64, error) {
+	raw, ok := mopts[key]
+	if !ok {
+		return 0, nil
+	}
+	delete(mopts, key)
+
+	val, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || val < 0 {
+		ctx.Warningf("erofs.getInt64FromMountOptionsMap: invalid %s=%q", key, raw)
+		return 0, linuxerr.EINVAL
+	}
+	return val, nil
+}
+
+func shouldUseReadForIO(imageFD int) bool {
 	var st unix.Statfs_t
 	if err := unix.Fstatfs(imageFD, &st); err != nil {
 		// Detection is best-effort; fall back to reading via the mapping.
-		ctx.Warningf("erofs.shouldUseReadForIO: fstatfs failed, defaulting to using mmap for reads: %v", err)
-		return false, nil
+		log.Warningf("erofs.shouldUseReadForIO: fstatfs failed, defaulting to using mmap for reads: %v", err)
+		return false
 	}
 	// Use read syscalls when the EROFS image file lives on FUSE filesystem.
 	// This avoids faulting the mapping in page by page and turning a large
 	// read into many small, largely serialized requests to the FUSE server.
-	return st.Type == linux.FUSE_SUPER_MAGIC, nil
+	return st.Type == linux.FUSE_SUPER_MAGIC
 }
 
 // Release implements vfs.FilesystemImpl.Release.

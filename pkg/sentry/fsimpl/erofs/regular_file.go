@@ -88,7 +88,7 @@ func (r *regularFileReader) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) 
 		case !e.Mapped:
 			n, err = safemem.ZeroSeq(dst)
 		case r.inode.fs.useReadForIO:
-			n, err = hostfd.Preadv2(int32(r.inode.fs.image.FD()), dst, int64(e.ImageOff+within), 0 /* flags */)
+			n, err = hostfd.Preadv2(int32(r.inode.fs.image.FD()), dst, int64(r.inode.fs.image.BaseOffset()+e.ImageOff+within), 0 /* flags */)
 		default:
 			var data []byte
 			if data, err = r.inode.fs.image.BytesAt(e.ImageOff+within, dst.NumBytes()); err == nil {
@@ -309,4 +309,9 @@ func (mf *imageMemmapFile) DataFD(fr memmap.FileRange) (int, error) {
 // FD implements memmap.File.FD.
 func (mf *imageMemmapFile) FD() int {
 	return mf.image.FD()
+}
+
+// BaseOffset returns the byte offset of the image within its host file.
+func (mf *imageMemmapFile) BaseOffset() uint64 {
+	return mf.image.BaseOffset()
 }
