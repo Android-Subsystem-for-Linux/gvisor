@@ -252,9 +252,10 @@ func (d *Dirent) Nid() uint64 {
 //
 // +stateify savable
 type Image struct {
-	src   *os.File `state:"nosave"`
-	bytes []byte   `state:"nosave"`
-	sb    SuperBlock
+	src     *os.File `state:"nosave"`
+	bytes   []byte   `state:"nosave"`
+	baseOff uint64   `state:"nosave"`
+	sb      SuperBlock
 
 	// devices are the image's extra devices, in device table order. The data
 	// of each device with blocks is in the image file at its unified address.
@@ -282,16 +283,50 @@ type device struct {
 //
 // On success, the ownership of src is transferred to Image.
 func OpenImage(src *os.File) (*Image, error) {
-	i := &Image{src: src}
+	return OpenImageRange(src, 0, 0)
+}
+
+// OpenImageRange returns an Image providing access to the byte range
+// [off, off+size) of src. A size of 0 maps from off to the end of src.
+//
+// On success, the ownership of src is transferred to Image.
+func OpenImageRange(src *os.File, off, size int64) (*Image, error) {
+	if off < 0 {
+		return nil, fmt.Errorf("negative image offset: %d", off)
+	}
+	if size < 0 {
+		return nil, fmt.Errorf("negative image size: %d", size)
+	}
+	if off%int64(hostarch.PageSize) != 0 {
+		return nil, fmt.Errorf("image offset %d is not aligned to page size %d", off, hostarch.PageSize)
+	}
+
+	stat, err := src.Stat()
+	if err != nil {
+		return nil, err
+	}
+	fileSize := stat.Size()
+	if off > fileSize {
+		return nil, fmt.Errorf("image offset %d exceeds file size %d", off, fileSize)
+	}
+	if size == 0 {
+		size = fileSize - off
+	} else if size > fileSize-off {
+		return nil, fmt.Errorf("image range [%d, +%d) exceeds file size %d", off, size, fileSize)
+	}
+	if size == 0 {
+		return nil, fmt.Errorf("image size is zero")
+	}
+	if size > math.MaxInt {
+		return nil, fmt.Errorf("image size %d exceeds max int %d", size, math.MaxInt)
+	}
+
+	i := &Image{src: src, baseOff: uint64(off)}
 
 	var cu cleanup.Cleanup
 	defer cu.Clean()
 
-	stat, err := i.src.Stat()
-	if err != nil {
-		return nil, err
-	}
-	i.bytes, err = unix.Mmap(int(i.src.Fd()), 0, int(stat.Size()), unix.PROT_READ, unix.MAP_SHARED)
+	i.bytes, err = unix.Mmap(int(i.src.Fd()), off, int(size), unix.PROT_READ, unix.MAP_SHARED)
 	if err != nil {
 		return nil, err
 	}
@@ -305,6 +340,11 @@ func OpenImage(src *os.File) (*Image, error) {
 	}
 	cu.Release()
 	return i, nil
+}
+
+// BaseOffset returns the byte offset of this image within its underlying file.
+func (i *Image) BaseOffset() uint64 {
+	return i.baseOff
 }
 
 // Close closes the image.

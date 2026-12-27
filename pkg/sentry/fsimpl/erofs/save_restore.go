@@ -15,31 +15,61 @@
 package erofs
 
 import (
-	"context"
+	goContext "context"
 	"fmt"
 	"os"
 
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/erofs"
 	"gvisor.dev/gvisor/pkg/refs"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
+// ImageRange specifies the byte range of an EROFS image within its host FD.
+type ImageRange struct {
+	Offset int64
+	Size   int64
+}
+
+type restoreImageRangesKey struct{}
+
+// WithRestoreImageRanges associates optional host file byte ranges with EROFS
+// filesystem resource IDs during restore. Resources omitted from ranges open
+// the entire file starting at offset 0.
+func WithRestoreImageRanges(ctx context.Context, ranges map[checkpoint.ResourceID]ImageRange) context.Context {
+	return context.WithValue(ctx, restoreImageRangesKey{}, ranges)
+}
+
+func restoreImageRangesFromContext(ctx goContext.Context) map[checkpoint.ResourceID]ImageRange {
+	ranges, _ := ctx.Value(restoreImageRangesKey{}).(map[checkpoint.ResourceID]ImageRange)
+	return ranges
+}
+
 // afterLoad is called by stateify.
-func (fs *filesystem) afterLoad(ctx context.Context) {
+func (fs *filesystem) afterLoad(ctx goContext.Context) {
 	fs.memoryFile = pgalloc.MemoryFileFromContext(ctx)
 	fdmap := vfs.RestoreFilesystemFDMapFromContext(ctx)
 	fd, ok := fdmap[fs.iopts.UniqueID]
 	if !ok {
 		panic(fmt.Sprintf("no image FD available for filesystem with unique ID %q, map: %#v", fs.iopts.UniqueID, fdmap))
 	}
-	newImage, err := erofs.OpenImage(os.NewFile(uintptr(fd), "EROFS image file"))
+	var r ImageRange
+	if ranges := restoreImageRangesFromContext(ctx); ranges != nil {
+		r = ranges[fs.iopts.UniqueID]
+	}
+	f := os.NewFile(uintptr(fd), "EROFS image file")
+	newImage, err := erofs.OpenImageRange(f, r.Offset, r.Size)
 	if err != nil {
-		panic(fmt.Sprintf("erofs.OpenImage failed: %v", err))
+		f.Close()
+		panic(fmt.Sprintf("erofs.OpenImageRange failed: %v", err))
 	}
 	if got, want := newImage.SuperBlock(), fs.image.SuperBlock(); got != want {
+		newImage.Close()
 		panic(fmt.Sprintf("superblock mismatch detected on restore, got %+v, expected %+v", got, want))
 	}
+	fs.useReadForIO = shouldUseReadForIO(fd)
 	// We need to update the image in place, as there are other pointers
 	// pointing to this image as well.
 	*fs.image = *newImage
@@ -51,12 +81,12 @@ func (d *dentry) saveParent() *dentry {
 }
 
 // loadParent is called by stateify.
-func (d *dentry) loadParent(_ context.Context, parent *dentry) {
+func (d *dentry) loadParent(_ goContext.Context, parent *dentry) {
 	d.parent.Store(parent)
 }
 
 // afterLoad is called by stateify.
-func (d *dentry) afterLoad(context.Context) {
+func (d *dentry) afterLoad(goContext.Context) {
 	if d.refs.Load() != -1 {
 		refs.Register(d)
 	}
