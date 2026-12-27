@@ -2484,6 +2484,8 @@ func (image *TaskImage) StateFields() []string {
 		"fu",
 		"st",
 		"NotDumpable",
+		"execFD",
+		"execFDValueAddr",
 	}
 }
 
@@ -2499,6 +2501,8 @@ func (image *TaskImage) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(2, &image.MemoryManager)
 	stateSinkObject.Save(3, &image.fu)
 	stateSinkObject.SaveBool(5, &image.NotDumpable)
+	stateSinkObject.Save(6, &image.execFD)
+	stateSinkObject.Save(7, &image.execFDValueAddr)
 	stateSinkObject.SaveValue(4, stValue)
 }
 
@@ -2511,6 +2515,8 @@ func (image *TaskImage) StateLoad(ctx context.Context, stateSourceObject state.S
 	stateSourceObject.Load(2, &image.MemoryManager)
 	stateSourceObject.Load(3, &image.fu)
 	stateSourceObject.LoadBool(5, &image.NotDumpable)
+	stateSourceObject.Load(6, &image.execFD)
+	stateSourceObject.Load(7, &image.execFDValueAddr)
 	stateSourceObject.LoadValueTo(4, (*syscallTableInfo)(nil), image)
 }
 
