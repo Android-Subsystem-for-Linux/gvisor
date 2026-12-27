@@ -21,6 +21,7 @@ import (
 	"math"
 	"math/bits"
 	"strconv"
+	"strings"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -61,12 +62,17 @@ const (
 	// maxBufferSize is the largest size a send buffer can grow to.
 	maxSendBufferSize = 4 << 20 // 4MB
 
-	// supportedGroups is the set of multicast groups that are supported.
-	supportedGroups = 1<<(linux.RTNLGRP_LINK-1) |
+	// supportedRouteGroups is the set of NETLINK_ROUTE multicast groups that
+	// are supported.
+	supportedRouteGroups = 1<<(linux.RTNLGRP_LINK-1) |
 		1<<(linux.RTNLGRP_IPV4_IFADDR-1) |
 		1<<(linux.RTNLGRP_IPV4_ROUTE-1) |
 		1<<(linux.RTNLGRP_IPV6_IFADDR-1) |
 		1<<(linux.RTNLGRP_IPV6_ROUTE-1)
+
+	// supportedUeventGroups is the set of NETLINK_KOBJECT_UEVENT multicast
+	// groups that are supported: kernel (1) and udev (2).
+	supportedUeventGroups = (1 << 0) | (1 << 1)
 )
 
 var errNoFilter = syserr.New("no filter attached", errno.ENOENT)
@@ -340,21 +346,35 @@ func (s *Socket) bindPortLocked(t *kernel.Task, port int32) *syserr.Error {
 	return nil
 }
 
+func (s *Socket) supportedGroups() uint64 {
+	switch s.Protocol() {
+	case linux.NETLINK_ROUTE:
+		return supportedRouteGroups
+	case linux.NETLINK_KOBJECT_UEVENT:
+		return supportedUeventGroups
+	default:
+		return 0
+	}
+}
+
 func (s *Socket) checkMcastSupport() *syserr.Error {
-	// Currently only ROUTE family sockets support multicast.
-	if s.Protocol() != linux.NETLINK_ROUTE {
+	switch s.Protocol() {
+	case linux.NETLINK_ROUTE:
+		// Not all inet.Stacks relay interface events, currently only netstack/tcpip does.
+		if _, ok := s.Stack().(inet.InterfaceEventPublisher); !ok {
+			return syserr.ErrNotSupported
+		}
+		return nil
+	case linux.NETLINK_KOBJECT_UEVENT:
+		return nil
+	default:
 		return syserr.ErrNotSupported
 	}
-	// Not all inet.Stacks relay interface events, currently only netstack/tcpip does.
-	if _, ok := s.Stack().(inet.InterfaceEventPublisher); !ok {
-		return syserr.ErrNotSupported
-	}
-	return nil
 }
 
 // preconditions: the netlink multicast table is locked.
 func (s *Socket) joinGroups(groups uint64) *syserr.Error {
-	if groups&supportedGroups != groups {
+	if groups&s.supportedGroups() != groups {
 		return syserr.ErrNotSupported
 	}
 	if err := s.checkMcastSupport(); err != nil {
@@ -377,7 +397,7 @@ func (s *Socket) joinGroup(group uint32) *syserr.Error {
 		return syserr.ErrInvalidArgument
 	}
 	groups := uint64(1) << (group - 1)
-	if groups&supportedGroups != groups {
+	if groups&s.supportedGroups() != groups {
 		return syserr.ErrNotSupported
 	}
 	if err := s.checkMcastSupport(); err != nil {
@@ -398,7 +418,7 @@ func (s *Socket) leaveGroup(group uint32) *syserr.Error {
 		return syserr.ErrInvalidArgument
 	}
 	groups := uint64(1) << (group - 1)
-	if groups&supportedGroups != groups {
+	if groups&s.supportedGroups() != groups {
 		return syserr.ErrNotSupported
 	}
 	if err := s.checkMcastSupport(); err != nil {
@@ -765,6 +785,7 @@ func (s *Socket) GetSockName(t *kernel.Task) (linux.SockAddr, uint32, *syserr.Er
 	sa := &linux.SockAddrNetlink{
 		Family: linux.AF_NETLINK,
 		PortID: uint32(s.portID),
+		Groups: uint32(s.groups.Load()),
 	}
 	return sa, uint32(sa.SizeBytes()), nil
 }
@@ -827,9 +848,7 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 		if trunc {
 			n = int64(r.MsgSize)
 		}
-		if srcPort, err := strconv.ParseUint(r.From.Addr, 10, 32); err == nil {
-			from.PortID = uint32(srcPort)
-		}
+		parseFromAddr(r.From.Addr, from)
 		return int(n), mflags, from, fromLen, socket.ControlMessages{Unix: r.Control}, syserr.FromError(err)
 	}
 
@@ -850,9 +869,7 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 			if trunc {
 				n = int64(r.MsgSize)
 			}
-			if srcPort, err := strconv.ParseUint(r.From.Addr, 10, 32); err == nil {
-				from.PortID = uint32(srcPort)
-			}
+			parseFromAddr(r.From.Addr, from)
 			return int(n), mflags, from, fromLen, socket.ControlMessages{Unix: r.Control}, syserr.FromError(err)
 		}
 
@@ -885,8 +902,27 @@ func (kernelSCM) Credentials(*kernel.Task) (kernel.ThreadID, auth.UID, auth.GID)
 // kernelCreds is the concrete version of kernelSCM used in all creds.
 var kernelCreds = &kernelSCM{}
 
-func (s *Socket) sendBufs(ctx context.Context, bufs [][]byte, cms transport.ControlMessages, srcPort uint32) *syserr.Error {
-	from := transport.Address{Addr: strconv.FormatUint(uint64(srcPort), 10)}
+func formatFromAddr(srcPort, srcGroups uint32) string {
+	if srcGroups == 0 {
+		return strconv.FormatUint(uint64(srcPort), 10)
+	}
+	return strconv.FormatUint(uint64(srcPort), 10) + ":" + strconv.FormatUint(uint64(srcGroups), 10)
+}
+
+func parseFromAddr(addr string, from *linux.SockAddrNetlink) {
+	portStr, groupStr, hasGroup := strings.Cut(addr, ":")
+	if srcPort, err := strconv.ParseUint(portStr, 10, 32); err == nil {
+		from.PortID = uint32(srcPort)
+	}
+	if hasGroup {
+		if srcGroups, err := strconv.ParseUint(groupStr, 10, 32); err == nil {
+			from.Groups = uint32(srcGroups)
+		}
+	}
+}
+
+func (s *Socket) sendBufs(ctx context.Context, bufs [][]byte, cms transport.ControlMessages, srcPort, srcGroups uint32) *syserr.Error {
+	from := transport.Address{Addr: formatFromAddr(srcPort, srcGroups)}
 	_, notify, err := s.connection.Send(ctx, bufs, cms, from)
 	// If the buffer is full, we simply drop messages, just like Linux.
 	// TODO(b/456238795): Implement netlink ENOBUFS.
@@ -897,6 +933,23 @@ func (s *Socket) sendBufs(ctx context.Context, bufs [][]byte, cms transport.Cont
 		s.connection.NotifyDataReady()
 	}
 	return nil
+}
+
+// BroadcastMulticast delivers a kernel-originated multicast datagram to every
+// netlink socket in netns subscribed to protocol and 1-indexed multicast group.
+func BroadcastMulticast(ctx context.Context, netns *inet.Namespace, protocol int, group uint32, payload []byte) {
+	if netns == nil || group == 0 || group > 32 || len(payload) == 0 {
+		return
+	}
+	groupMask := uint32(1) << (group - 1)
+	cms := transport.ControlMessages{
+		Credentials: kernelCreds,
+	}
+	netns.NetlinkMcastTable().ForEachMcastSock(protocol, int(group), func(ns inet.NetlinkSocket) {
+		if s, ok := ns.(*Socket); ok {
+			_ = s.sendBufs(ctx, [][]byte{payload}, cms, 0 /* srcPort */, groupMask)
+		}
+	})
 }
 
 // SendResponse sends the kernel's response messages in ms back to userspace.
@@ -911,7 +964,7 @@ func (s *Socket) SendResponse(ctx context.Context, ms *nlmsg.MessageSet) *syserr
 	}
 
 	if len(bufs) > 0 {
-		if err := s.sendBufs(ctx, bufs, cms, 0 /* srcPort */); err != nil {
+		if err := s.sendBufs(ctx, bufs, cms, 0 /* srcPort */, 0 /* srcGroups */); err != nil {
 			return err
 		}
 	}
@@ -932,7 +985,7 @@ func (s *Socket) SendResponse(ctx context.Context, ms *nlmsg.MessageSet) *syserr
 		// Add the dump_done_errno payload.
 		m.Put(primitive.AllocateInt32(0))
 
-		if err := s.sendBufs(ctx, [][]byte{m.Finalize()}, cms, 0 /* srcPort */); err != nil {
+		if err := s.sendBufs(ctx, [][]byte{m.Finalize()}, cms, 0 /* srcPort */, 0 /* srcGroups */); err != nil {
 			return err
 		}
 	}
@@ -1067,7 +1120,7 @@ func (s *Socket) sendMsg(ctx context.Context, src usermem.IOSequence, to []byte,
 			cms := transport.ControlMessages{
 				Credentials: control.MakeCreds(kernel.TaskFromContext(ctx)),
 			}
-			ns.(*Socket).sendBufs(ctx, [][]byte{buf}, cms, uint32(s.GetPortID()))
+			ns.(*Socket).sendBufs(ctx, [][]byte{buf}, cms, uint32(s.GetPortID()), uint32(1)<<(dstGroup-1))
 		})
 	}
 	// Because we ensure the kernel is the only valid port destination,

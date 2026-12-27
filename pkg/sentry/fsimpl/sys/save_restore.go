@@ -15,6 +15,7 @@
 package sys
 
 import (
+	"fmt"
 	"path"
 
 	"gvisor.dev/gvisor/pkg/context"
@@ -28,6 +29,9 @@ var _ vfs.FilesystemImplSaveRestoreExtension = (*filesystem)(nil)
 
 // PrepareSave implements vfs.FilesystemImplSaveRestoreExtension.PrepareSave.
 func (fs *filesystem) PrepareSave(ctx context.Context, _ vfs.PrepareSaveOptions) error {
+	if fs.hasCustomDyn {
+		return fmt.Errorf("sysfs: cannot save filesystem with custom dynamic sysfs entries")
+	}
 	// Cached dentries can be recreated on demand after restore, so
 	// do not save them.
 	fs.EvictCachedDentries(ctx)
