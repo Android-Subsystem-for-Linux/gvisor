@@ -8,6 +8,194 @@ import (
 	"gvisor.dev/gvisor/pkg/state"
 )
 
+func (f *dynamicFile) StateTypeName() string {
+	return "pkg/sentry/fsimpl/sys.dynamicFile"
+}
+
+func (f *dynamicFile) StateFields() []string {
+	return []string{
+		"DynamicBytesFile",
+		"customPath",
+	}
+}
+
+func (f *dynamicFile) beforeSave() {}
+
+// +checklocksignore
+func (f *dynamicFile) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.Save(0, &f.DynamicBytesFile)
+	stateSinkObject.Save(1, &f.customPath)
+}
+
+// +checklocksignore
+func (f *dynamicFile) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &f.DynamicBytesFile)
+	stateSourceObject.Load(1, &f.customPath)
+	stateSourceObject.AfterLoadTo(f)
+}
+
+// +checklocksignore
+func (f *dynamicFile) StateAfterLoad(ctx context.Context) {
+	f.afterLoad(ctx)
+}
+
+func (f *dynamicGenFile) StateTypeName() string {
+	return "pkg/sentry/fsimpl/sys.dynamicGenFile"
+}
+
+func (f *dynamicGenFile) StateFields() []string {
+	return []string{
+		"dynamicFile",
+		"parentDir",
+		"entryName",
+		"entryGen",
+	}
+}
+
+func (f *dynamicGenFile) beforeSave() {}
+
+// +checklocksignore
+func (f *dynamicGenFile) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	parentDirValue := f.saveParentDir()
+	_ = (*dynamicDir)(parentDirValue)
+	stateSinkObject.Save(0, &f.dynamicFile)
+	stateSinkObject.SaveString(2, &f.entryName)
+	stateSinkObject.SaveUint64(3, &f.entryGen)
+	stateSinkObject.SaveValue(1, parentDirValue)
+}
+
+// +checklocksignore
+func (f *dynamicGenFile) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &f.dynamicFile)
+	stateSourceObject.LoadString(2, &f.entryName)
+	stateSourceObject.LoadUint64(3, &f.entryGen)
+	stateSourceObject.LoadValueTo(1, (**dynamicDir)(nil), f)
+	stateSourceObject.AfterLoadTo(f)
+}
+
+// +checklocksignore
+func (f *dynamicGenFile) StateLoadValue(ctx context.Context, stateSlot int, stateValue any) {
+	switch stateSlot {
+	case 1:
+		f.loadParentDir(ctx, stateValue.(*dynamicDir))
+	}
+}
+
+// +checklocksignore
+func (f *dynamicGenFile) StateAfterLoad(ctx context.Context) {
+	f.afterLoad(ctx)
+}
+
+func (s *dynamicSymlink) StateTypeName() string {
+	return "pkg/sentry/fsimpl/sys.dynamicSymlink"
+}
+
+func (s *dynamicSymlink) StateFields() []string {
+	return []string{
+		"StaticSymlink",
+		"parentDir",
+		"entryName",
+		"entryGen",
+	}
+}
+
+func (s *dynamicSymlink) beforeSave() {}
+
+// +checklocksignore
+func (s *dynamicSymlink) StateSave(stateSinkObject state.Sink) {
+	s.beforeSave()
+	parentDirValue := s.saveParentDir()
+	_ = (*dynamicDir)(parentDirValue)
+	stateSinkObject.Save(0, &s.StaticSymlink)
+	stateSinkObject.SaveString(2, &s.entryName)
+	stateSinkObject.SaveUint64(3, &s.entryGen)
+	stateSinkObject.SaveValue(1, parentDirValue)
+}
+
+// +checklocksignore
+func (s *dynamicSymlink) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &s.StaticSymlink)
+	stateSourceObject.LoadString(2, &s.entryName)
+	stateSourceObject.LoadUint64(3, &s.entryGen)
+	stateSourceObject.LoadValueTo(1, (**dynamicDir)(nil), s)
+	stateSourceObject.AfterLoadTo(s)
+}
+
+// +checklocksignore
+func (s *dynamicSymlink) StateLoadValue(ctx context.Context, stateSlot int, stateValue any) {
+	switch stateSlot {
+	case 1:
+		s.loadParentDir(ctx, stateValue.(*dynamicDir))
+	}
+}
+
+// +checklocksignore
+func (s *dynamicSymlink) StateAfterLoad(ctx context.Context) {
+	s.afterLoad(ctx)
+}
+
+func (d *dynamicDir) StateTypeName() string {
+	return "pkg/sentry/fsimpl/sys.dynamicDir"
+}
+
+func (d *dynamicDir) StateFields() []string {
+	return []string{
+		"dir",
+		"fs",
+		"creds",
+		"customPath",
+		"parentDir",
+		"entryName",
+		"entryGen",
+		"staticNames",
+	}
+}
+
+func (d *dynamicDir) beforeSave() {}
+
+// +checklocksignore
+func (d *dynamicDir) StateSave(stateSinkObject state.Sink) {
+	d.beforeSave()
+	parentDirValue := d.saveParentDir()
+	_ = (*dynamicDir)(parentDirValue)
+	stateSinkObject.Save(0, &d.dir)
+	stateSinkObject.Save(1, &d.fs)
+	stateSinkObject.Save(2, &d.creds)
+	stateSinkObject.Save(3, &d.customPath)
+	stateSinkObject.SaveString(5, &d.entryName)
+	stateSinkObject.SaveUint64(6, &d.entryGen)
+	stateSinkObject.Save(7, &d.staticNames)
+	stateSinkObject.SaveValue(4, parentDirValue)
+}
+
+// +checklocksignore
+func (d *dynamicDir) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &d.dir)
+	stateSourceObject.Load(1, &d.fs)
+	stateSourceObject.Load(2, &d.creds)
+	stateSourceObject.Load(3, &d.customPath)
+	stateSourceObject.LoadString(5, &d.entryName)
+	stateSourceObject.LoadUint64(6, &d.entryGen)
+	stateSourceObject.Load(7, &d.staticNames)
+	stateSourceObject.LoadValueTo(4, (**dynamicDir)(nil), d)
+	stateSourceObject.AfterLoadTo(d)
+}
+
+// +checklocksignore
+func (d *dynamicDir) StateLoadValue(ctx context.Context, stateSlot int, stateValue any) {
+	switch stateSlot {
+	case 4:
+		d.loadParentDir(ctx, stateValue.(*dynamicDir))
+	}
+}
+
+// +checklocksignore
+func (d *dynamicDir) StateAfterLoad(ctx context.Context) {
+	d.afterLoad(ctx)
+}
+
 func (r *dirRefs) StateTypeName() string {
 	return "pkg/sentry/fsimpl/sys.dirRefs"
 }
@@ -186,6 +374,8 @@ func (fs *filesystem) StateFields() []string {
 		"enableTPUProxyPaths",
 		"testSysfsPathPrefix",
 		"productName",
+		"customDynDirs",
+		"customDynFiles",
 		"root",
 	}
 }
@@ -200,7 +390,9 @@ func (fs *filesystem) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveBool(2, &fs.enableTPUProxyPaths)
 	stateSinkObject.SaveString(3, &fs.testSysfsPathPrefix)
 	stateSinkObject.SaveString(4, &fs.productName)
-	stateSinkObject.Save(5, &fs.root)
+	stateSinkObject.Save(5, &fs.customDynDirs)
+	stateSinkObject.Save(6, &fs.customDynFiles)
+	stateSinkObject.Save(7, &fs.root)
 }
 
 func (fs *filesystem) afterLoad(context.Context) {}
@@ -212,7 +404,9 @@ func (fs *filesystem) StateLoad(ctx context.Context, stateSourceObject state.Sou
 	stateSourceObject.LoadBool(2, &fs.enableTPUProxyPaths)
 	stateSourceObject.LoadString(3, &fs.testSysfsPathPrefix)
 	stateSourceObject.LoadString(4, &fs.productName)
-	stateSourceObject.Load(5, &fs.root)
+	stateSourceObject.Load(5, &fs.customDynDirs)
+	stateSourceObject.Load(6, &fs.customDynFiles)
+	stateSourceObject.Load(7, &fs.root)
 }
 
 func (d *dir) StateTypeName() string {
@@ -472,6 +666,10 @@ func (ef *errorFile) StateLoad(ctx context.Context, stateSourceObject state.Sour
 }
 
 func init() {
+	state.RegisterStruct((*dynamicFile)(nil))
+	state.RegisterStruct((*dynamicGenFile)(nil))
+	state.RegisterStruct((*dynamicSymlink)(nil))
+	state.RegisterStruct((*dynamicDir)(nil))
 	state.RegisterStruct((*dirRefs)(nil))
 	state.RegisterNoHooks((*kcovInode)(nil))
 	state.RegisterNoHooks((*kcovFD)(nil))

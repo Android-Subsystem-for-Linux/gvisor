@@ -70,6 +70,9 @@ type InternalData struct {
 	// TestSysfsPathPrefix is a prefix for the sysfs paths. It is useful for
 	// unit testing.
 	TestSysfsPathPrefix string
+	// Custom, when non-nil, merges additional read-only subtrees into /sys
+	// under /sys/devices, /sys/class, /sys/bus, and /sys/dev/char.
+	Custom *CustomSysfs `state:"nosave"`
 }
 
 // filesystem implements vfs.FilesystemImpl.
@@ -83,8 +86,10 @@ type filesystem struct {
 	testSysfsPathPrefix string
 	// productName is the value of devices/virtual/dmi/id/product_name. If
 	// empty, the DMI directories are not created.
-	productName string
-	root        *dir
+	productName    string
+	customDynDirs  []*dynamicDir
+	customDynFiles []*dynamicFile
+	root           *dir
 }
 
 // Name implements vfs.FilesystemType.Name.
@@ -141,12 +146,15 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	}
 
 	busSub := make(map[string]kernfs.Inode)     // /sys/bus
+	devCharSub := make(map[string]kernfs.Inode) // /sys/dev/char
 	pciDevices := make(map[string]kernfs.Inode) // /sys/bus/pci/devices
 	pciDrivers := make(map[string]kernfs.Inode) // /sys/bus/pci/drivers
 	kernelSub := kernelDir(ctx, fs, creds)      // /sys/kernel
+	var customSysfs *CustomSysfs
 	if opts.InternalData != nil {
 		idata := opts.InternalData.(*InternalData)
 		fs.productName = idata.ProductName
+		customSysfs = idata.Custom
 		if idata.EnableTPUProxyPaths {
 			fs.enableTPUProxyPaths = true
 			fs.testSysfsPathPrefix = idata.TestSysfsPathPrefix
@@ -227,14 +235,23 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	}
 	devicesSub["system"] = fs.newDir(ctx, creds, defaultSysDirMode, systemSub)
 
+	fs.applyCustomSysfs(ctx, creds, customSysfs, devicesSub, classSub, busSub, devCharSub)
 	fs.addDMIDirs(ctx, creds, classSub, devicesSub)
+	var devChar kernfs.Inode
+	if customSysfs != nil && customSysfs.DevCharProvider != nil {
+		dd := fs.newDynamicDir(ctx, creds, defaultSysDirMode, fs.NextIno(), devCharSub, customSysfs.DevCharProvider, nil, "", 0, []string{"dev", "char"})
+		fs.customDynDirs = append(fs.customDynDirs, dd)
+		devChar = dd
+	} else {
+		devChar = fs.newDir(ctx, creds, defaultSysDirMode, devCharSub)
+	}
 	root := fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
 		"block": fs.newDir(ctx, creds, defaultSysDirMode, nil),
 		"bus":   fs.newDir(ctx, creds, defaultSysDirMode, busSub),
 		"class": fs.newDir(ctx, creds, defaultSysDirMode, classSub),
 		"dev": fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
 			"block": fs.newDir(ctx, creds, defaultSysDirMode, nil),
-			"char":  fs.newDir(ctx, creds, defaultSysDirMode, nil),
+			"char":  devChar,
 		}),
 		"devices":  fs.newDir(ctx, creds, defaultSysDirMode, devicesSub),
 		"firmware": fs.newDir(ctx, creds, defaultSysDirMode, nil),
@@ -256,16 +273,47 @@ func (fs *filesystem) addDMIDirs(ctx context.Context, creds *auth.Credentials, c
 		return
 	}
 	log.Debugf("Setting product_name: %q", fs.productName)
-	classSub["dmi"] = fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
-		"id": kernfs.NewStaticSymlink(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), "../../devices/virtual/dmi/id"),
-	})
-	devicesSub["virtual"] = fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
-		"dmi": fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
+	if _, exists := classSub["dmi"]; !exists {
+		classSub["dmi"] = fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
+			"id": kernfs.NewStaticSymlink(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), "../../devices/virtual/dmi/id"),
+		})
+	}
+	newDMIDir := func() kernfs.Inode {
+		return fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
 			"id": fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
 				"product_name": fs.newStaticFile(ctx, creds, defaultSysMode, fs.productName+"\n"),
 			}),
-		}),
-	})
+		})
+	}
+	existing, ok := devicesSub["virtual"]
+	if !ok {
+		devicesSub["virtual"] = fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
+			"dmi": newDMIDir(),
+		})
+		return
+	}
+	switch vdir := existing.(type) {
+	case *dir:
+		if child, err := vdir.OrderedChildren.Lookup(ctx, "dmi"); err == nil {
+			child.DecRef(ctx)
+			return
+		}
+		vdir.IncLinks(vdir.OrderedChildren.Populate(map[string]kernfs.Inode{
+			"dmi": newDMIDir(),
+		}))
+	case *dynamicDir:
+		if child, err := vdir.OrderedChildren.Lookup(ctx, "dmi"); err == nil {
+			child.DecRef(ctx)
+			return
+		}
+		vdir.IncLinks(vdir.OrderedChildren.Populate(map[string]kernfs.Inode{
+			"dmi": newDMIDir(),
+		}))
+		if vdir.staticNames == nil {
+			vdir.staticNames = make(map[string]struct{}, 1)
+		}
+		vdir.staticNames["dmi"] = struct{}{}
+	}
 }
 
 // cpuDir returns the inode for /sys/devices/system/cpu.
@@ -708,6 +756,11 @@ func (*implStatFS) StatFS(context.Context, *vfs.Filesystem) (linux.Statfs, error
 type staticFile struct {
 	kernfs.DynamicBytesFile
 	vfs.StaticData
+}
+
+// StatFS implements kernfs.Inode.StatFS.
+func (*staticFile) StatFS(context.Context, *vfs.Filesystem) (linux.Statfs, error) {
+	return vfs.GenericStatFS(linux.SYSFS_MAGIC), nil
 }
 
 func (fs *filesystem) newStaticFile(ctx context.Context, creds *auth.Credentials, mode linux.FileMode, data string) kernfs.Inode {
