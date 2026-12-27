@@ -346,12 +346,23 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 	t.tg.oldRSeqCritical.Store(&OldRSeqCriticalRegion{})
 	t.tg.pidns.owner.mu.Unlock()
 
-	t.UnshareFdTable(int32(t.fdTable.CurrentMaxFDs()))
+	oldFDTable := t.fdTable
+	newFDTable := oldFDTable.Fork(t, int32(oldFDTable.CurrentMaxFDs()))
 
 	// Remove FDs with the CloseOnExec flag set.
-	t.fdTable.RemoveIf(t, func(_ *vfs.FileDescription, flags FDFlags) bool {
+	newFDTable.RemoveIf(t, func(_ *vfs.FileDescription, flags FDFlags) bool {
 		return flags.CloseOnExec
 	})
+	if err := r.image.installExecFD(t, newFDTable); err != nil {
+		newFDTable.DecRef(t)
+		r.image.release(t)
+		t.PrepareGroupExit(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+		return (*runExit)(nil)
+	}
+	t.mu.Lock()
+	t.fdTable = newFDTable
+	t.mu.Unlock()
+	oldFDTable.DecRef(t)
 
 	// Handle the robust futex list.
 	t.exitRobustList()
