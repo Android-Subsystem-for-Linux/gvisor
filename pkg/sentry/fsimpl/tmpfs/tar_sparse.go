@@ -159,6 +159,9 @@ func collectSparseExtents(rf *regularFile) (uint64, []sparseExtent, uint64, bool
 
 	rf.dataMu.RLock()
 	defer rf.dataMu.RUnlock()
+	if rf.hostMemfd != nil {
+		return 0, nil, 0, false
+	}
 	extents, dataBytes, ok := collectSparseExtentsFromRanges(&rf.data, size)
 	if !ok {
 		return 0, nil, 0, false

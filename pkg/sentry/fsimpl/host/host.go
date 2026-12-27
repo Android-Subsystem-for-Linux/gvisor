@@ -153,6 +153,10 @@ type inode struct {
 	// negative FD, so code that makes these syscalls must check for -1 first.
 	hostFD int `state:"nosave"`
 
+	// notSealable caches EINVAL from F_GET_SEALS on non-memfd host files so
+	// subsequent non-private mmaps skip the unsupported fcntl.
+	notSealable atomicbitops.Bool `state:"nosave"`
+
 	// restoreKey is used to identify the `hostFD` after a restore is performed.
 	restoreKey checkpoint.ResourceID
 
@@ -1171,6 +1175,20 @@ func (f *fileDescription) ConfigureMMap(_ context.Context, opts *memmap.MMapOpts
 	// mapped, but we only allow regular files.
 	if f.inode.ftype != unix.S_IFREG {
 		return linuxerr.ENODEV
+	}
+	if !opts.Private && !f.inode.notSealable.Load() {
+		if fd := f.inode.hostFD; fd >= 0 {
+			if seals, err := unix.FcntlInt(uintptr(fd), linux.F_GET_SEALS, 0); err == nil {
+				if seals&(linux.F_SEAL_WRITE|linux.F_SEAL_FUTURE_WRITE) != 0 {
+					if opts.Perms.Write {
+						return linuxerr.EPERM
+					}
+					opts.MaxPerms.Write = false
+				}
+			} else if err == unix.EINVAL {
+				f.inode.notSealable.Store(true)
+			}
+		}
 	}
 	return vfs.GenericConfigureMMap(&f.vfsfd, f.inode, opts)
 }

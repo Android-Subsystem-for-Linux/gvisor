@@ -693,6 +693,20 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
 		}
 	}
 
+	if w.Control.Rights != nil {
+		if w.To != nil {
+			if p, ok := w.To.(transport.RightsPreparer); ok {
+				if err := p.PrepareRights(t, w.Control.Rights); err != nil {
+					return 0, syserr.FromError(err)
+				}
+			}
+		} else if p, ok := s.ep.(transport.RightsPreparer); ok {
+			if err := p.PrepareRights(t, w.Control.Rights); err != nil {
+				return 0, syserr.FromError(err)
+			}
+		}
+	}
+
 	// CopyInTo does not call w for an empty src, so send empty packets directly.
 	if src.NumBytes() == 0 && s.stype != linux.SOCK_STREAM {
 		n, notify, err := s.ep.SendMsg(t, [][]byte{}, w.Control, w.To)
@@ -709,9 +723,6 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
 	if err != linuxerr.ErrWouldBlock || flags&linux.MSG_DONTWAIT != 0 {
 		return int(n), syserr.FromError(err)
 	}
-
-	// Only send SCM Rights once (see net/unix/af_unix.c:unix_stream_sendmsg).
-	w.Control.Rights = nil
 
 	// We'll have to block. Register for notification and keep trying to
 	// send all the data.

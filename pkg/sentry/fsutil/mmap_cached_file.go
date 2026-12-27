@@ -113,6 +113,7 @@ func pagesInChunk(fr memmap.FileRange, chunkStart uint64) int64 {
 type mapping struct {
 	addr     uintptr
 	writable bool
+	private  bool `state:"nosave"`
 }
 
 // oldMapping stores superseded chunk mapping addresses. The first address is
@@ -327,6 +328,41 @@ func (f *MmapCachedFile) MapInternal(fr memmap.FileRange, at hostarch.AccessType
 	return safemem.BlockSeqFromSlice(blocks), err
 }
 
+// mmapChunk maps a single chunk of fd. Read-only chunks prefer MAP_SHARED so
+// subsequent write upgrades on O_RDWR descriptors can use in-place mprotect,
+// falling back to MAP_PRIVATE on EPERM for write-sealed memfds (F_SEAL_WRITE).
+func mmapChunk(fd int32, chunkStart uint64, write bool) (mapping, unix.Errno) {
+	prot := unix.PROT_READ
+	if write {
+		prot |= unix.PROT_WRITE
+	}
+	addr, _, errno := unix.Syscall6(
+		unix.SYS_MMAP,
+		0,
+		uintptr(chunkSize()),
+		uintptr(prot),
+		unix.MAP_SHARED,
+		uintptr(fd),
+		uintptr(chunkStart))
+	if errno == 0 {
+		return mapping{addr: addr, writable: write}, 0
+	}
+	if !write && errno == unix.EPERM {
+		addr, _, errno = unix.Syscall6(
+			unix.SYS_MMAP,
+			0,
+			uintptr(chunkSize()),
+			uintptr(prot),
+			unix.MAP_PRIVATE,
+			uintptr(fd),
+			uintptr(chunkStart))
+		if errno == 0 {
+			return mapping{addr: addr, writable: false, private: true}, 0
+		}
+	}
+	return mapping{}, errno
+}
+
 // +checklocks:f.mapsMu
 func (f *MmapCachedFile) forEachMappingBlockLocked(fr memmap.FileRange, write bool, fn func(safemem.Block)) error {
 	fd := f.fd.Load()
@@ -344,33 +380,38 @@ func (f *MmapCachedFile) forEachMappingBlockLocked(fr memmap.FileRange, write bo
 	for {
 		m, ok := f.mappings[chunkStart]
 		if !ok {
-			addr, _, errno := unix.Syscall6(
-				unix.SYS_MMAP,
-				0,
-				uintptr(chunkSize()),
-				uintptr(prot),
-				unix.MAP_SHARED,
-				uintptr(fd),
-				uintptr(chunkStart))
+			var errno unix.Errno
+			m, errno = mmapChunk(fd, chunkStart, write)
 			if errno != 0 {
 				return errno
 			}
-			m = mapping{addr, write}
 			f.mappings[chunkStart] = m
 		} else if write && !m.writable {
 			// Upgrade permissions in place with mprotect when the existing VMA
-			// has VM_MAYWRITE. Unlike mmap with MAP_FIXED, mprotect does not
-			// unmap m.addr if it fails.
-			_, _, errno := unix.Syscall(
-				unix.SYS_MPROTECT,
-				m.addr,
-				uintptr(chunkSize()),
-				uintptr(prot))
-			if errno == unix.EACCES {
-				// m.addr may have been mapped from a read-only file description
-				// before f.fd was replaced via dup3, leaving the VMA without
-				// VM_MAYWRITE. Allocate a new writable mapping without
-				// MAP_FIXED and keep m.addr valid until all references drop.
+			// is MAP_SHARED and has VM_MAYWRITE. Never mprotect a MAP_PRIVATE
+			// fallback VMA: Linux always grants VM_MAYWRITE on MAP_PRIVATE, so
+			// mprotect would silently succeed and direct writes to private CoW
+			// pages instead of failing with EPERM on write-sealed memfds or
+			// writing through to the file.
+			var errno unix.Errno
+			needNewMapping := m.private
+			if !needNewMapping {
+				_, _, errno = unix.Syscall(
+					unix.SYS_MPROTECT,
+					m.addr,
+					uintptr(chunkSize()),
+					uintptr(prot))
+				if errno == unix.EACCES {
+					// m.addr may have been mapped from a read-only file
+					// description before f.fd was replaced via dup3 (or from an
+					// F_SEAL_FUTURE_WRITE memfd), leaving the VMA without
+					// VM_MAYWRITE. Allocate a new writable MAP_SHARED mapping
+					// without MAP_FIXED and keep m.addr valid until all
+					// references drop.
+					needNewMapping = true
+				}
+			}
+			if needNewMapping {
 				var addr uintptr
 				addr, _, errno = unix.Syscall6(
 					unix.SYS_MMAP,
@@ -383,6 +424,7 @@ func (f *MmapCachedFile) forEachMappingBlockLocked(fr memmap.FileRange, write bo
 				if errno == 0 {
 					f.retainOldMappingLocked(chunkStart, m.addr)
 					m.addr = addr
+					m.private = false
 				}
 			}
 			if errno != 0 {
@@ -448,23 +490,12 @@ func (f *MmapCachedFile) RegenerateMappings(newFD int, replaceFD func() error) e
 		}
 	}
 	for chunkStart, m := range f.mappings {
-		prot := unix.PROT_READ
-		if m.writable {
-			prot |= unix.PROT_WRITE
-		}
-		addr, _, errno := unix.Syscall6(
-			unix.SYS_MMAP,
-			0,
-			uintptr(chunkSize()),
-			uintptr(prot),
-			unix.MAP_SHARED,
-			uintptr(newFD),
-			uintptr(chunkStart))
+		nm, errno := mmapChunk(int32(newFD), chunkStart, m.writable)
 		if errno != 0 {
 			unmapStaged()
 			return errno
 		}
-		newMappings[chunkStart] = mapping{addr, m.writable}
+		newMappings[chunkStart] = nm
 	}
 	if err := replaceFD(); err != nil {
 		unmapStaged()
@@ -477,6 +508,54 @@ func (f *MmapCachedFile) RegenerateMappings(newFD int, replaceFD func() error) e
 		f.retainOldMappingLocked(chunkStart, m.addr)
 	}
 	f.mappings = newMappings
+	return nil
+}
+
+// DowngradeMappingsToPrivate replaces every cached MAP_SHARED mapping
+// (including superseded oldMappings) with a read-only MAP_PRIVATE mapping at
+// the same virtual address via MAP_FIXED. This drops VM_MAYWRITE so
+// F_SEAL_WRITE can be applied to a backing memfd without invalidating
+// previously returned internal block addresses.
+func (f *MmapCachedFile) DowngradeMappingsToPrivate() error {
+	f.mapsMu.Lock()
+	defer f.mapsMu.Unlock()
+
+	fd := f.fd.Load()
+	if fd < 0 {
+		return unix.EBADF
+	}
+	downgrade := func(chunkStart uint64, addr uintptr) unix.Errno {
+		_, _, errno := unix.Syscall6(
+			unix.SYS_MMAP,
+			addr,
+			uintptr(chunkSize()),
+			unix.PROT_READ,
+			unix.MAP_PRIVATE|unix.MAP_FIXED,
+			uintptr(fd),
+			uintptr(chunkStart))
+		return errno
+	}
+	for chunkStart, m := range f.mappings {
+		if m.private {
+			continue
+		}
+		if errno := downgrade(chunkStart, m.addr); errno != 0 {
+			return errno
+		}
+		m.writable = false
+		m.private = true
+		f.mappings[chunkStart] = m
+	}
+	for chunkStart, om := range f.oldMappings {
+		if errno := downgrade(chunkStart, om.addr); errno != 0 {
+			return errno
+		}
+		for _, addr := range om.more {
+			if errno := downgrade(chunkStart, addr); errno != 0 {
+				return errno
+			}
+		}
+	}
 	return nil
 }
 
