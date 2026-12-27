@@ -131,6 +131,12 @@ func getRoutes() ([]inet.Route, error) {
 	return routes, nil
 }
 
+// ExtractRoutes populates the given routes slice with the data from the host
+// route table.
+func ExtractRoutes(routeMsgs []syscall.NetlinkMessage) ([]inet.Route, error) {
+	return extractRoutes(routeMsgs)
+}
+
 // extractRoutes populates the given routes slice with the data from the host
 // route table.
 func extractRoutes(routeMsgs []syscall.NetlinkMessage) ([]inet.Route, error) {
