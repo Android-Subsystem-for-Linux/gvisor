@@ -248,8 +248,6 @@ func (rf *regularFile) StateFields() []string {
 	}
 }
 
-func (rf *regularFile) beforeSave() {}
-
 // +checklocksignore
 func (rf *regularFile) StateSave(stateSinkObject state.Sink) {
 	rf.beforeSave()

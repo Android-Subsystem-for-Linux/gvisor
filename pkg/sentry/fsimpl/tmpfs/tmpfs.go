@@ -128,6 +128,10 @@ type filesystem struct {
 	// inodesUsed is the number of inodes used by this filesystem.
 	inodesUsed atomicbitops.Uint64
 
+	// promotedHostMemfds tracks live regularFiles backed by a host memfd,
+	// allowing PrepareSave to fail cleanly before saving MemoryFile.
+	promotedHostMemfds atomicbitops.Int64 `state:"nosave"`
+
 	// allowXattrPrefix is a set of xattr namespace prefixes that this
 	// tmpfs mount will allow. It is immutable.
 	allowXattrPrefix map[string]struct{}
@@ -820,8 +824,14 @@ func (i *inode) decRef(ctx context.Context) {
 			// Release memory used by regFile to store data. Since regFile is
 			// no longer usable, we don't need to grab any locks or update any
 			// metadata.
-			pagesDec := impl.data.DropAll(i.fs.mf)
-			impl.inode.fs.unaccountPages(pagesDec)
+			if impl.hostMemfd != nil {
+				impl.inode.fs.unaccountPages(impl.pages.Load())
+				impl.inode.fs.promotedHostMemfds.Add(-1)
+				impl.hostMemfd.MappableRelease()
+			} else {
+				pagesDec := impl.data.DropAll(i.fs.mf)
+				impl.inode.fs.unaccountPages(pagesDec)
+			}
 		}
 
 		// Account for deletion of the inode itself
