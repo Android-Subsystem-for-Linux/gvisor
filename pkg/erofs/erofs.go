@@ -297,8 +297,8 @@ func OpenImageRange(src *os.File, off, size int64) (*Image, error) {
 	if size < 0 {
 		return nil, fmt.Errorf("negative image size: %d", size)
 	}
-	if off%int64(hostarch.PageSize) != 0 {
-		return nil, fmt.Errorf("image offset %d is not aligned to page size %d", off, hostarch.PageSize)
+	if off%int64(hostarch.HostPageSize) != 0 {
+		return nil, fmt.Errorf("image offset %d is not aligned to host page size %d", off, hostarch.HostPageSize)
 	}
 
 	stat, err := src.Stat()

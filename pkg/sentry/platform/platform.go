@@ -398,6 +398,18 @@ type ProcessPriorityObserver interface {
 	RemoveProcessPriority(groupID uint64)
 }
 
+// ProtectIfMappedAddressSpace is an optional AddressSpace capability that
+// downgrades protections in place for already-mapped pages in ar without
+// unmapping them or failing on unmapped holes.
+//
+// Preconditions:
+//   - ar is page-aligned and non-empty.
+//   - at.Any() == true.
+//   - at must not grant any permission bit absent from existing mappings.
+type ProtectIfMappedAddressSpace interface {
+	ProtectIfMapped(ar hostarch.AddrRange, at hostarch.AccessType)
+}
+
 // AddressSpace represents a virtual address space in which a Context can
 // execute.
 type AddressSpace interface {

@@ -139,7 +139,7 @@ func IMAWorkAroundForMemFile(fd uintptr) {
 	m, _, errno := unix.Syscall6(
 		unix.SYS_MMAP,
 		0,
-		hostarch.PageSize,
+		hostarch.HostPageSize,
 		unix.PROT_EXEC,
 		unix.MAP_SHARED,
 		fd,
@@ -152,7 +152,7 @@ func IMAWorkAroundForMemFile(fd uintptr) {
 		if _, _, errno := unix.Syscall(
 			unix.SYS_MUNMAP,
 			m,
-			hostarch.PageSize,
+			hostarch.HostPageSize,
 			0); errno != 0 {
 			panic(fmt.Sprintf("failed to unmap PROT_EXEC MemoryFile mapping: %v", errno))
 		}

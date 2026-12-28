@@ -36,7 +36,7 @@ func CheckHostPageSize() error {
 // checkPageSize implements CheckHostPageSize for the given host page size and
 // page size in use.
 func checkPageSize(hostPageSize, pageSize int) error {
-	if !IsSupportedPageSize(hostPageSize) || hostPageSize != pageSize {
+	if !IsSupportedPageSize(hostPageSize) || hostPageSize < pageSize || hostPageSize%pageSize != 0 {
 		return fmt.Errorf("unsupported host page size %d (page size in use: %d)", hostPageSize, pageSize)
 	}
 	return nil

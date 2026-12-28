@@ -325,6 +325,8 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						Mode:    pgalloc.AllocateUncommitted,
 						Huge:    huge,
 						Dir:     allocDir,
+						Align:   uint64(hostarch.HostPageSize),
+						Phase:   hostarch.HostPageOffset(uint64(allocAR.Start)),
 					}
 					// If the allocation is hugepage-backed and
 					// callerIndirectCommit is true, the caller will commit every
@@ -386,36 +388,20 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						return pstart, pgap, err
 					}
 					pstart = pmaIterator{} // iterators invalidated
-					for _, t := range ts {
-						newpmaAR := vseg.addrRangeOf(t.Source)
-						newpma := pma{
-							file:           t.File,
-							off:            t.Offset,
-							translatePerms: t.Perms,
-							effectivePerms: vma.effectivePerms.Intersect(t.Perms),
-							maxPerms:       vma.maxPerms.Intersect(t.Perms),
-						}
-						if vma.private {
-							newpma.effectivePerms.Write = false
-							newpma.maxPerms.Write = false
-							newpma.needCOW = true
-						}
-						mm.addRSSLocked(newpmaAR)
-						t.File.IncRef(t.FileRange(), memCgID)
-						// This is valid because memmap.Mappable.Translate is
-						// required to return Translations in increasing
-						// Translation.Source order.
-						pseg = mm.pmas.Insert(pgap, newpmaAR, newpma)
-						pgap = pseg.NextGap()
+					var firstStart, lastEnd hostarch.Addr
+					pseg, firstStart, lastEnd = mm.insertTranslatedPMAsLocked(vseg, pgap, reqAR, at, ts, memCgID)
+					if !pseg.Ok() {
+						return pstart, pgap, err
 					}
+					pgap = pseg.NextGap()
 					// The error returned by Translate is only significant if
 					// it occurred before ar.End.
-					if err != nil && vseg.addrRangeOf(ts[len(ts)-1].Source).End < ar.End {
+					if err != nil && lastEnd < ar.End {
 						return pstart, pgap, err
 					}
 					// Rewind pseg to the first pma inserted and continue the
 					// loop to check if we need to break copy-on-write.
-					pseg, pgap = mm.findOrSeekPrevUpperBoundPMA(vseg.addrRangeOf(ts[0].Source).Start, pgap), pmaGapIterator{}
+					pseg, pgap = mm.findOrSeekPrevUpperBoundPMA(firstStart, pgap), pmaGapIterator{}
 					continue
 				}
 
@@ -452,11 +438,18 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						// being able to do much. So only copy up to one page
 						// before and after the pages required.
 						stackMaskAR := ar
-						if newStart := stackMaskAR.Start - hostarch.Addr(hostarch.PageSize); newStart < stackMaskAR.Start {
-							stackMaskAR.Start = newStart
-						}
-						if newEnd := stackMaskAR.End + hostarch.Addr(hostarch.PageSize); newEnd > stackMaskAR.End {
-							stackMaskAR.End = newEnd
+						if hostarch.HostPageSize > hostarch.PageSize {
+							stackMaskAR.Start = hostarch.Addr(hostarch.HostPageRoundDown(uint64(stackMaskAR.Start)))
+							if newEnd, ok := hostarch.HostPageRoundUp(uint64(stackMaskAR.End)); ok {
+								stackMaskAR.End = hostarch.Addr(newEnd)
+							}
+						} else {
+							if newStart := stackMaskAR.Start - hostarch.Addr(hostarch.PageSize); newStart < stackMaskAR.Start {
+								stackMaskAR.Start = newStart
+							}
+							if newEnd := stackMaskAR.End + hostarch.Addr(hostarch.PageSize); newEnd > stackMaskAR.End {
+								stackMaskAR.End = newEnd
+							}
 						}
 						copyAR = pseg.Range().Intersect(stackMaskAR)
 					} else {
@@ -478,6 +471,8 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						Mode:       pgalloc.AllocateAndWritePopulate,
 						Huge:       huge,
 						Dir:        allocDir,
+						Align:      uint64(hostarch.HostPageSize),
+						Phase:      hostarch.HostPageOffset(uint64(copyAR.Start)),
 						ReaderFunc: reader.ReadToBlocks,
 					})
 					if _, ok := err.(safecopy.BusError); ok {

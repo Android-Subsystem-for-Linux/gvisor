@@ -26,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/futex"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
 )
 
 // HandleUserFault handles an application page fault. sp is the faulting
@@ -294,7 +295,8 @@ func (mm *MemoryManager) MapStack(ctx context.Context) (hostarch.AddrRange, erro
 
 	// Determine the stack's desired location. Unlike Linux, address
 	// randomization can't be disabled.
-	stackEnd := mm.layout.MaxAddr - hostarch.Addr(rand.Int63n(int64(mm.layout.MaxStackRand))).RoundDown()
+	stackRand := hostarch.Addr(hostarch.HostPageRoundDown(uint64(rand.Int63n(int64(mm.layout.MaxStackRand)))))
+	stackEnd := hostarch.Addr(hostarch.HostPageRoundDown(uint64(mm.layout.MaxAddr - stackRand)))
 	if stackEnd < szaddr {
 		return hostarch.AddrRange{}, linuxerr.ENOMEM
 	}
@@ -540,9 +542,13 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 	switch opts.Move {
 	case MRemapMayMove:
 		vma := vseg.ValuePtr()
+		remapOff := vma.off + uint64(oldAddr-vseg.Start())
+		if vma.mappable == nil {
+			remapOff = hostarch.HostPageOffset(uint64(oldAddr))
+		}
 		newAddr, err := mm.findAvailableLocked(newSize, findAvailableOpts{
 			Mappable:  vma.mappable,
-			Offset:    vma.off + uint64(oldAddr-vseg.Start()),
+			Offset:    remapOff,
 			GrowsDown: vma.growsDown,
 			Stack:     vma.isStack,
 		})
@@ -755,6 +761,7 @@ func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms h
 		mm.pmas.MergeOutsideRange(ar)
 	}()
 	pseg := mm.pmas.LowerBoundSegment(ar.Start)
+	_, hasProtect := mm.as.(platform.ProtectIfMappedAddressSpace)
 	var didUnmapAS bool
 	for {
 		// Check for permission validity before splitting vmas, for consistency
@@ -782,15 +789,30 @@ func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms h
 			if pseg.Range().Overlaps(vseg.Range()) {
 				pseg = mm.pmas.Isolate(pseg, vseg.Range())
 				pma := pseg.ValuePtr()
-				if !effectivePerms.SupersetOf(pma.effectivePerms) && !didUnmapAS {
+				oldPerms := pma.effectivePerms
+				newPerms := effectivePerms.Intersect(pma.translatePerms)
+				if pma.needCOW {
+					newPerms.Write = false
+				}
+				pma.effectivePerms = newPerms
+				if hasProtect {
+					if newPerms != oldPerms {
+						switch {
+						case !newPerms.Any():
+							mm.unmapASLocked(pseg.Range())
+						case oldPerms.SupersetOf(newPerms):
+							mm.protectASLocked(pseg.Range(), newPerms)
+						default:
+							if err := mm.mapASLocked(context.Background(), pseg, pseg.Range(), memmap.PlatformEffectDefault); err != nil {
+								mm.unmapASLocked(pseg.Range())
+							}
+						}
+					}
+				} else if !effectivePerms.SupersetOf(oldPerms) && !didUnmapAS {
 					// Unmap all of ar, not just vseg.Range(), to minimize host
 					// syscalls.
 					mm.unmapASLocked(ar)
 					didUnmapAS = true
-				}
-				pma.effectivePerms = effectivePerms.Intersect(pma.translatePerms)
-				if pma.needCOW {
-					pma.effectivePerms.Write = false
 				}
 			}
 			pseg = pseg.NextSegment()

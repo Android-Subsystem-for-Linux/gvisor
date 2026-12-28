@@ -56,6 +56,40 @@ func IsPageAligned[T bytecount](x T) bool {
 	return PageOffset(x) == 0
 }
 
+// HostPageRoundDown returns x rounded down to the nearest multiple of
+// HostPageSize.
+func HostPageRoundDown[T bytecount](x T) T {
+	return x &^ T(HostPageMask)
+}
+
+// HostPageRoundUp returns x rounded up to the nearest multiple of HostPageSize.
+// ok is true iff rounding up does not overflow the range of T.
+func HostPageRoundUp[T bytecount](x T) (val T, ok bool) {
+	val = HostPageRoundDown(x + T(HostPageMask))
+	ok = val >= x
+	return
+}
+
+// MustHostPageRoundUp is equivalent to HostPageRoundUp, but panics if rounding
+// up overflows.
+func MustHostPageRoundUp[T bytecount](x T) T {
+	val, ok := HostPageRoundUp(x)
+	if !ok {
+		panic("HostPageRoundUp overflows")
+	}
+	return val
+}
+
+// HostPageOffset returns the offset of x into its containing host page.
+func HostPageOffset[T bytecount](x T) T {
+	return x & T(HostPageMask)
+}
+
+// IsHostPageAligned returns true if x is a multiple of HostPageSize.
+func IsHostPageAligned[T bytecount](x T) bool {
+	return HostPageOffset(x) == 0
+}
+
 // ToPagesRoundUp returns (the number of pages equal to x bytes rounded up,
 // true). If rounding x up to a multiple of PageSize overflows the range of T,
 // ToPagesRoundUp returns (unspecified, false).

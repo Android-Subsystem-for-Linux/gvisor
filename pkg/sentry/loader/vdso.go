@@ -195,28 +195,40 @@ func PrepareVDSO(mf *pgalloc.MemoryFile) (*VDSO, error) {
 		return nil, fmt.Errorf("VDSO size overflows? %#x", len(vdsodata.Binary))
 	}
 
-	vdso, err := mf.Allocate(uint64(size), pgalloc.AllocOpts{Kind: usage.System})
+	// Allocate [vvar] and [vdso] contiguously in a single HostPageSize-aligned
+	// region (padding the VDSO tail to HostPageSize when HostPageSize > PageSize)
+	// so [vvar+vdso] maps as a single Uniform host page.
+	paramSize := uint64(hostarch.PageSize)
+	vdsoSize := uint64(size)
+	if hostarch.HostPageSize > hostarch.PageSize {
+		total, ok := hostarch.HostPageRoundUp(paramSize + vdsoSize)
+		if !ok {
+			return nil, fmt.Errorf("VDSO total size overflows: %#x + %#x", paramSize, vdsoSize)
+		}
+		vdsoSize = total - paramSize
+	}
+
+	region, err := mf.Allocate(paramSize+vdsoSize, pgalloc.AllocOpts{
+		Kind:  usage.System,
+		Align: uint64(hostarch.HostPageSize),
+		Phase: 0,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("unable to allocate VDSO memory: %v", err)
 	}
+	paramPage := memmap.FileRange{Start: region.Start, End: region.Start + paramSize}
+	vdso := memmap.FileRange{Start: paramPage.End, End: region.End}
 
 	ims, err := mf.MapInternal(vdso, hostarch.ReadWrite)
 	if err != nil {
-		mf.DecRef(vdso)
+		mf.DecRef(region)
 		return nil, fmt.Errorf("unable to map VDSO memory: %v", err)
 	}
 
 	_, err = safemem.CopySeq(ims, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(vdsodata.Binary)))
 	if err != nil {
-		mf.DecRef(vdso)
+		mf.DecRef(region)
 		return nil, fmt.Errorf("unable to copy VDSO into memory: %v", err)
-	}
-
-	// Finally, allocate a param page for this VDSO.
-	paramPage, err := mf.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.System})
-	if err != nil {
-		mf.DecRef(vdso)
-		return nil, fmt.Errorf("unable to allocate VDSO param page: %v", err)
 	}
 
 	return &VDSO{
@@ -329,6 +341,12 @@ func loadVDSO(ctx context.Context, m *mm.MemoryManager, v *VDSO, bin loadedELF) 
 	}
 
 	// Set additional protections for the individual segments.
+	ptLoadCount := 0
+	for _, phdr := range v.phdrs {
+		if phdr.Type == elf.PT_LOAD {
+			ptLoadCount++
+		}
+	}
 	var first *elf.ProgHeader
 	for i, phdr := range v.phdrs {
 		if phdr.Type != elf.PT_LOAD {
@@ -356,6 +374,12 @@ func loadVDSO(ctx context.Context, m *mm.MemoryManager, v *VDSO, bin loadedELF) 
 		if !ok {
 			ctx.Warningf("PT_LOAD segment size overflows: %#x", phdr.Memsz+segAddr.PageOffset())
 			return 0, linuxerr.ENOEXEC
+		}
+		// Keep a single-PT_LOAD VDSO (such as arm64) in one unified VMA across
+		// its trailing host-page zero padding so the first fault maps the whole
+		// VDSO and [vvar+vdso] resolves to a single Uniform host page.
+		if ptLoadCount == 1 && hostarch.HostPageSize > hostarch.PageSize && segPage == vdsoAddr {
+			segSize = hostarch.Addr(v.vdso.Length())
 		}
 		segEnd, ok := segPage.AddLength(uint64(segSize))
 		if !ok {

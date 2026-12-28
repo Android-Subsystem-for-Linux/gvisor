@@ -20,6 +20,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
@@ -36,6 +37,7 @@ func (fs *filesystem) saveMf() checkpoint.ResourceID {
 
 // loadMf is called by stateify.
 func (fs *filesystem) loadMf(ctx goContext.Context, resourceID checkpoint.ResourceID) {
+	fs.immutableSpaceID = memmap.NextImmutableSpaceID()
 	if !resourceID.Ok() {
 		fs.mf = pgalloc.MemoryFileFromContext(ctx)
 		return

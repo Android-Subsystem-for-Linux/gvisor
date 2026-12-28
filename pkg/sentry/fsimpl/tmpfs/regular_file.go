@@ -1063,7 +1063,9 @@ func (rw *regularFileReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64,
 				// hugepage, but either start or end are not hugepage-aligned,
 				// consider allocating small pages on either end and huge pages
 				// in the middle.
-				Huge: mayHuge && hostarch.IsHugePageAligned(gapMR.Start) && hostarch.IsHugePageAligned(gapMR.End),
+				Huge:  mayHuge && hostarch.IsHugePageAligned(gapMR.Start) && hostarch.IsHugePageAligned(gapMR.End),
+				Align: uint64(hostarch.HostPageSize),
+				Phase: hostarch.HostPageOffset(gapMR.Start),
 			})
 			if err != nil {
 				retErr = err
@@ -1387,4 +1389,23 @@ func IsMemfdDentry(d *vfs.Dentry) bool {
 		return false
 	}
 	return rf.memfd
+}
+
+var _ memmap.ImmutableSource = (*regularFile)(nil)
+
+// ImmutableSourceID implements memmap.ImmutableSource.ImmutableSourceID.
+// A tmpfs regular file is eligible only after both F_SEAL_WRITE and
+// F_SEAL_SHRINK are permanently applied.
+func (rf *regularFile) ImmutableSourceID() (memmap.ImmutableSourceID, bool) {
+	const requiredSeals = linux.F_SEAL_WRITE | linux.F_SEAL_SHRINK
+	rf.dataMu.RLock()
+	immutable := rf.seals&requiredSeals == requiredSeals
+	rf.dataMu.RUnlock()
+	if !immutable || rf.inode.fs.immutableSpaceID == 0 {
+		return memmap.ImmutableSourceID{}, false
+	}
+	return memmap.ImmutableSourceID{
+		SpaceID:  rf.inode.fs.immutableSpaceID,
+		ObjectID: rf.inode.ino,
+	}, true
 }

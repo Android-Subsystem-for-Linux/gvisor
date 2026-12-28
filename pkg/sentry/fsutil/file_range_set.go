@@ -183,8 +183,14 @@ func (s *FileRangeSet) Fill(ctx context.Context, required, optional memmap.Mappa
 				}
 			}
 		}
+		if hostarch.HostPageSize > hostarch.PageSize {
+			opts.Align = uint64(hostarch.HostPageSize)
+			opts.Phase = hostarch.HostPageOffset(gr.Start)
+		}
 		fr, err := mf.Allocate(gr.Length(), opts)
 		opts.Huge = wantHuge
+		opts.Align = 0
+		opts.Phase = 0
 
 		// Store anything we managed to read into the cache.
 		if done := fr.Length(); done != 0 {

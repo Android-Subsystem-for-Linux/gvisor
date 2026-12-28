@@ -26,6 +26,15 @@ const (
 	// PageMask is PageSize - 1.
 	PageMask = PageSize - 1
 
+	// HostPageShift is the binary log of the host kernel page size.
+	HostPageShift = PageShift
+
+	// HostPageSize is the host kernel page size.
+	HostPageSize = PageSize
+
+	// HostPageMask is HostPageSize - 1.
+	HostPageMask = PageMask
+
 	// MinPageShift is the binary log of the smallest supported page size.
 	MinPageShift = PageShift
 

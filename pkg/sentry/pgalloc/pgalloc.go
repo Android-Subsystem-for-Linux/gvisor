@@ -142,6 +142,11 @@ type MemoryFile struct {
 	// subreleased is protected by mu.
 	subreleased map[uint64]uint64
 
+	// subreleased16k maps HostPageSize-aligned file offsets to bitmasks of
+	// sub-released small guest pages within that host page when
+	// HostPageSize > PageSize. subreleased16k is protected by mu.
+	subreleased16k map[uint64]uint16
+
 	// These fields are used for memory accounting.
 	//
 	// Memory accounting is based on identifying the set of committed pages.
@@ -186,6 +191,11 @@ type MemoryFile struct {
 
 	// evictionWG counts the number of goroutines currently performing evictions.
 	evictionWG sync.WaitGroup
+
+	// phaseCache holds an optional EvictableMemoryUser attached to this
+	// MemoryFile (such as mm's host-page phase-realignment cache).
+	phaseCacheMu sync.Mutex
+	phaseCache   EvictableMemoryUser
 
 	// opts holds options passed to NewMemoryFile. opts is immutable.
 	opts MemoryFileOpts
@@ -495,6 +505,7 @@ func (f *MemoryFile) initFields() {
 	f.unfreeSmall.InsertRange(fullFR, unfreeInfo{})
 	f.unfreeHuge.InsertRange(fullFR, unfreeInfo{})
 	f.subreleased = make(map[uint64]uint64)
+	f.subreleased16k = make(map[uint64]uint16)
 	f.evictable = make(map[EvictableMemoryUser]*evictableMemoryUserInfo)
 	chunks := []chunkInfo(nil)
 	f.chunks.Store(&chunks)
@@ -568,6 +579,16 @@ type AllocOpts struct {
 	// Dir indicates the direction in which offsets are allocated.
 	Dir Direction
 
+	// Align requests that the returned range satisfy
+	// (fr.Start & (Align - 1)) == Phase. Values <= hostarch.PageSize have no
+	// effect. When > hostarch.PageSize, Align must be a power-of-two multiple
+	// of hostarch.PageSize (<= chunkSize) and Phase must be page-aligned and
+	// less than Align. Ignored when Huge is true.
+	Align uint64
+
+	// Phase is the desired offset modulo Align for Align > hostarch.PageSize.
+	Phase uint64
+
 	// If ReaderFunc is provided, the allocated memory is filled by calling it
 	// repeatedly until either length bytes are read or a non-nil error is
 	// returned. It returns the allocated memory, truncated down to the nearest
@@ -630,6 +651,8 @@ type allocState struct {
 	willCommit bool // either us or our caller
 	recycled   bool
 	huge       bool
+	align      uint64
+	phase      uint64
 }
 
 // Allocate returns a range of initially-zeroed pages of the given length, with
@@ -646,11 +669,15 @@ func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange, 
 		panic(fmt.Sprintf("invalid allocation length: %#x", length))
 	}
 
+	huge := opts.Huge && f.opts.ExpectHugepages
+	align, phase := validateAllocAlign(opts, huge)
 	alloc := allocState{
 		length:     length,
 		opts:       opts,
 		willCommit: opts.Mode != AllocateUncommitted,
-		huge:       opts.Huge && f.opts.ExpectHugepages,
+		huge:       huge,
+		align:      align,
+		phase:      phase,
 	}
 
 	fr, err := f.findAllocatableAndMarkUsed(&alloc)
@@ -832,12 +859,7 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
 	// No suitable waste pages or we can't use them.
 retryFree:
 	// Try to allocate free pages from existing chunks.
-	var ufgap unfreeGapIterator
-	if alloc.opts.Dir == BottomUp {
-		ufgap = unfree.FirstLargeEnoughGap(alloc.length)
-	} else {
-		ufgap = unfree.LastLargeEnoughGap(alloc.length)
-	}
+	ufgap, freeFR := findFreeGap(unfree, alloc)
 	if !ufgap.Ok() {
 		// Extend the file to create more chunks.
 		err = f.extendChunksLocked(alloc)
@@ -847,17 +869,7 @@ retryFree:
 		// Retry the allocation using new chunks.
 		goto retryFree
 	}
-	if alloc.opts.Dir == BottomUp {
-		fr = memmap.FileRange{
-			Start: ufgap.Start(),
-			End:   ufgap.Start() + alloc.length,
-		}
-	} else {
-		fr = memmap.FileRange{
-			Start: ufgap.End() - alloc.length,
-			End:   ufgap.End(),
-		}
-	}
+	fr = freeFR
 	unfree.Insert(ufgap, fr, unfreeInfo{refs: 1})
 	// These pages should all be known-decommitted; mark them
 	// unknown-commitment, since they can be concurrently committed by the
@@ -887,10 +899,14 @@ func findRecyclable(unwaste *unwasteSet, alloc *allocState) (unwasteGapIterator,
 		return uwgap, memmap.FileRange{}
 	}
 	fr, ok := recycleRange(uwgap, alloc)
-	if !ok && alloc.huge {
-		// A gap this large always contains a hugepage-aligned range of
-		// alloc.length bytes.
-		minSize := alloc.length + uint64(hostarch.HugePageSize) - uint64(hostarch.PageSize)
+	if !ok {
+		align, _ := alloc.effectiveAlign()
+		if align == 0 {
+			return unwasteGapIterator{}, memmap.FileRange{}
+		}
+		// A gap this large always contains an aligned range of alloc.length
+		// bytes matching alloc.phase.
+		minSize := alloc.length + align - uint64(hostarch.PageSize)
 		if minSize < alloc.length { // overflow
 			return unwasteGapIterator{}, memmap.FileRange{}
 		}
@@ -915,24 +931,7 @@ func largeEnoughGap(unwaste *unwasteSet, alloc *allocState, minSize uint64) unwa
 // recycleRange returns the range in uwgap that alloc should recycle, and
 // whether uwgap can fit it.
 func recycleRange(uwgap unwasteGapIterator, alloc *allocState) (memmap.FileRange, bool) {
-	var fr memmap.FileRange
-	if alloc.opts.Dir == BottomUp {
-		fr.Start = uwgap.Start()
-		if alloc.huge {
-			var ok bool
-			if fr.Start, ok = hostarch.HugePageRoundUp(fr.Start); !ok {
-				return fr, false
-			}
-		}
-		fr.End = fr.Start + alloc.length
-	} else {
-		fr.End = uwgap.End()
-		if alloc.huge {
-			fr.End = hostarch.HugePageRoundDown(fr.End)
-		}
-		fr.Start = fr.End - alloc.length
-	}
-	return fr, uwgap.Range().IsSupersetOf(fr)
+	return alignedRangeInGap(uwgap.Start(), uwgap.End(), alloc)
 }
 
 // Preconditions: f.mu must be locked.
@@ -956,7 +955,14 @@ func (f *MemoryFile) extendChunksLocked(alloc *allocState) error {
 			}
 		}
 	}
-	incNrChunks := (alloc.length + chunkMask - tail) / chunkSize
+	needLen := alloc.length
+	if align, _ := alloc.effectiveAlign(); align > uint64(hostarch.PageSize) {
+		needLen += align - uint64(hostarch.PageSize)
+		if needLen < alloc.length {
+			return linuxerr.ENOMEM
+		}
+	}
+	incNrChunks := (needLen + chunkMask - tail) / chunkSize
 	incFileSize := incNrChunks * chunkSize
 	newNrChunks := oldNrChunks + incNrChunks
 	if newNrChunks > maxChunks || newNrChunks < oldNrChunks /* overflow */ {
@@ -1043,13 +1049,18 @@ func tryPopulateMadv(b safemem.Block) bool {
 	if madvPopulateWriteDisabled.Load() != 0 {
 		return false
 	}
-	// Only call madvise(MADV_POPULATE_WRITE) if >=2 pages are being populated.
-	// 1 syscall overhead >= 1 page fault overhead. This is because syscalls are
-	// susceptible to additional overheads like seccomp-bpf filters and auditing.
-	if b.Len() <= int(hostarch.PageSize) {
+	start, ok := hostarch.HostPageRoundUp(b.Addr())
+	if !ok {
 		return true
 	}
-	_, _, errno := unix.Syscall(unix.SYS_MADVISE, b.Addr(), uintptr(b.Len()), unix.MADV_POPULATE_WRITE)
+	end := hostarch.HostPageRoundDown(b.Addr() + uintptr(b.Len()))
+	// Only call madvise(MADV_POPULATE_WRITE) if >=2 host pages are being
+	// populated, on a host-page-aligned inner range so 16 KiB hosts never fail
+	// with EINVAL and permanently disable pre-population.
+	if end <= start || end-start <= hostarch.HostPageSize {
+		return true
+	}
+	_, _, errno := unix.Syscall(unix.SYS_MADVISE, start, end-start, unix.MADV_POPULATE_WRITE)
 	if errno != 0 {
 		if errno == unix.EINVAL {
 			// EINVAL is expected if MADV_POPULATE_WRITE is not supported (Linux <5.14).
@@ -1532,6 +1543,10 @@ func (f *MemoryFile) releaseLocked(fr memmap.FileRange, huge bool) {
 	}()
 
 	if !huge {
+		if hostarch.HostPageSize > hostarch.PageSize {
+			f.releaseSmallHostPagesLocked(fr)
+			return
+		}
 		// Decommit the range being released, then mark the released range as
 		// freed.
 		f.mu.Unlock()
@@ -1885,11 +1900,15 @@ func (f *MemoryFile) updateUsageLocked(memCgIDs map[uint32]struct{}) error {
 		}
 		var checkErr error
 		f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
-			s := chunk.sliceAt(chunkFR)
+			alignedFR := memmap.FileRange{
+				Start: hostarch.HostPageRoundDown(chunkFR.Start),
+				End:   hostarch.MustHostPageRoundUp(chunkFR.End),
+			}
+			s := chunk.sliceAt(alignedFR)
 
 			// Ensure that we have sufficient buffer for the call (one byte per
-			// page). The length of s must be page-aligned.
-			bufLen := len(s) >> hostarch.PageShift
+			// host page). The start and length of s must be host-page-aligned.
+			bufLen := len(s) >> hostarch.HostPageShift
 			if len(buf) < bufLen {
 				buf = make([]byte, bufLen)
 			}
@@ -1930,8 +1949,12 @@ func (f *MemoryFile) updateUsageLocked(memCgIDs map[uint32]struct{}) error {
 					}
 				}
 				commitFR := memmap.FileRange{
-					Start: chunkFR.Start + uint64(i)<<hostarch.PageShift,
-					End:   chunkFR.Start + uint64(j)<<hostarch.PageShift,
+					Start: alignedFR.Start + uint64(i)<<hostarch.HostPageShift,
+					End:   alignedFR.Start + uint64(j)<<hostarch.HostPageShift,
+				}.Intersect(chunkFR)
+				if commitFR.Length() == 0 {
+					i = j + 1
+					continue
 				}
 				// Advance maseg to commitFR.Start.
 				for maseg.Ok() && maseg.End() <= commitFR.Start {
@@ -2066,6 +2089,12 @@ func (f *MemoryFile) stringLocked() string {
 		fmt.Fprintf(&b, "unwasteHuge:\n%s", &f.unwasteHuge)
 	}
 	fmt.Fprintf(&b, "unfreeSmall:\n%s", &f.unfreeSmall)
+	if len(f.subreleased16k) != 0 {
+		fmt.Fprintf(&b, "subreleased16k:\n")
+		for off, mask := range f.subreleased16k {
+			fmt.Fprintf(&b, "- %#x: %#x\n", off, mask)
+		}
+	}
 	if f.opts.ExpectHugepages {
 		fmt.Fprintf(&b, "unfreeHuge:\n%s", &f.unfreeHuge)
 		fmt.Fprintf(&b, "subreleased:\n")

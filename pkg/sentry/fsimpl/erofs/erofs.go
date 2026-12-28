@@ -82,6 +82,11 @@ type filesystem struct {
 	// devMinor is the filesystem's minor device number. devMinor is immutable.
 	devMinor uint32
 
+	// immutableSpaceID uniquely identifies this mount for mm's shared
+	// immutable phase-realignment cache. immutableSpaceID is immutable after
+	// mount/restore.
+	immutableSpaceID uint64 `state:"nosave"`
+
 	// root is the root dentry. root is immutable.
 	root *dentry
 
@@ -197,6 +202,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		image:             image,
 		memoryFile:        memoryFile,
 		devMinor:          devMinor,
+		immutableSpaceID:  memmap.NextImmutableSpaceID(),
 		useReadForIO:      useReadForIO,
 		mf:                imageMemmapFile{image: image},
 		maxCachedDentries: defaultMaxCachedDentries,

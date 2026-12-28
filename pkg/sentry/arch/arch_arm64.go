@@ -288,7 +288,7 @@ func mmapRand(max uint64) hostarch.Addr {
 	if max == 0 {
 		return 0
 	}
-	return hostarch.Addr(rand.Int63n(int64(max))).RoundDown()
+	return hostarch.Addr(hostarch.HostPageRoundDown(uint64(rand.Int63n(int64(max)))))
 }
 
 // NewMmapLayout implements Context.NewMmapLayout consistently with Linux.
@@ -345,12 +345,20 @@ func (c *Context64) NewMmapLayout(min, max hostarch.Addr, r *limits.LimitSet) (M
 	}
 
 	rnd := mmapRand(uint64(maxRand))
+	bottomUp := hostarch.Addr(hostarch.HostPageRoundDown(uint64(max/3 + rnd)))
+	if bottomUp < min {
+		bottomUp = (max/3 + rnd).RoundDown()
+	}
+	topDown := hostarch.Addr(hostarch.HostPageRoundDown(uint64(max - gap - rnd)))
+	if topDown < min {
+		topDown = (max - gap - rnd).RoundDown()
+	}
 	l := MmapLayout{
 		MinAddr: min,
 		MaxAddr: max,
 		// TASK_UNMAPPED_BASE in Linux.
-		BottomUpBase:     (max/3 + rnd).RoundDown(),
-		TopDownBase:      (max - gap - rnd).RoundDown(),
+		BottomUpBase:     bottomUp,
+		TopDownBase:      topDown,
 		DefaultDirection: defaultDir,
 		// Stack randomization uses STACK_RND_MASK (maxStackRand64),
 		// which is independent of mmap randomization (maxMmapRand64).
@@ -387,7 +395,14 @@ func (c *Context64) PIELoadAddress(l MmapLayout) hostarch.Addr {
 		}
 	}
 
-	return base + mmapRand(uint64(pieRand))
+	pie := base + mmapRand(uint64(pieRand))
+	if aligned, ok := hostarch.HostPageRoundUp(uint64(pie)); ok && hostarch.Addr(aligned) < l.MaxAddr && (pie >= l.TopDownBase || hostarch.Addr(aligned) < l.TopDownBase) {
+		return hostarch.Addr(aligned)
+	}
+	if aligned := hostarch.Addr(hostarch.HostPageRoundDown(uint64(pie))); aligned >= l.MinAddr {
+		return aligned
+	}
+	return pie
 }
 
 // PtracePeekUser implements Context.PtracePeekUser.
