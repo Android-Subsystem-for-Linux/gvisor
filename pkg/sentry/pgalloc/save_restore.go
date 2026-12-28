@@ -159,6 +159,7 @@ func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) 
 	for _, s := range pb.UnwasteHuge {
 		f.unwasteHuge.InsertRange(memmap.FileRange{Start: s.Start, End: s.End}, unwasteInfo{})
 	}
+	f.reconcileSubreleased16kAfterLoadLocked()
 	return nil
 }
 
@@ -277,6 +278,14 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		decommitCount     uint64
 	)
 	decommitNow := func(fr memmap.FileRange) {
+		if hostarch.HostPageSize > hostarch.PageSize {
+			start, ok := hostarch.HostPageRoundUp(fr.Start)
+			end := hostarch.HostPageRoundDown(fr.End)
+			if !ok || start >= end {
+				return
+			}
+			fr = memmap.FileRange{Start: start, End: end}
+		}
 		decommitCount++
 		if err := f.decommitFile(fr); err != nil {
 			// This doesn't impact the correctness of saved memory, it just

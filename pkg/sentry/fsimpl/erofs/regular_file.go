@@ -251,7 +251,12 @@ func (i *inode) inlineTailPages(ctx context.Context, e erofs.Extent) (memmap.Fil
 		return memmap.FileRange{}, err
 	}
 	length, _ := hostarch.PageRoundUp(e.Length)
-	fr, err := i.fs.memoryFile.Allocate(length, pgalloc.AllocOpts{Kind: usage.PageCache, MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx)})
+	fr, err := i.fs.memoryFile.Allocate(length, pgalloc.AllocOpts{
+		Kind:    usage.PageCache,
+		MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx),
+		Align:   uint64(hostarch.HostPageSize),
+		Phase:   hostarch.HostPageOffset(e.Off),
+	})
 	if err != nil {
 		return memmap.FileRange{}, err
 	}
@@ -273,6 +278,19 @@ func (i *inode) InvalidateUnsavable(ctx context.Context) error {
 	i.mappings.InvalidateAll(memmap.InvalidateOpts{})
 	i.mapsMu.Unlock()
 	return nil
+}
+
+var _ memmap.ImmutableSource = (*inode)(nil)
+
+// ImmutableSourceID implements memmap.ImmutableSource.ImmutableSourceID.
+func (i *inode) ImmutableSourceID() (memmap.ImmutableSourceID, bool) {
+	if i.fs.immutableSpaceID == 0 {
+		return memmap.ImmutableSourceID{}, false
+	}
+	return memmap.ImmutableSourceID{
+		SpaceID:  i.fs.immutableSpaceID,
+		ObjectID: i.Nid(),
+	}, true
 }
 
 // +stateify savable

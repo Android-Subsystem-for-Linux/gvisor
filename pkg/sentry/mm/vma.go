@@ -229,7 +229,7 @@ func (mm *MemoryManager) findAvailableLocked(length uint64, opts findAvailableOp
 		if hugeStart, ok := hostarch.HugePageRoundUp(opts.Offset); ok && hugeStart < hugeEnd {
 			if paddedLen := length + uint64(hostarch.HugePageSize) - uint64(hostarch.PageSize); length < paddedLen {
 				if hugePaddedLen, ok := hostarch.HugePageRoundUp(paddedLen); ok {
-					if addr, err := mm.findAlignedAvailableLocked(hugePaddedLen, uint64(hostarch.HugePageSize), allowedAR, opts); err == nil {
+					if addr, err := mm.findAlignedAvailableLocked(hugePaddedLen, uint64(hostarch.HugePageSize), 0, allowedAR, opts); err == nil {
 						return addr + hostarch.Addr(hostarch.HugePageOffset(opts.Offset)), nil
 					}
 				}
@@ -238,12 +238,18 @@ func (mm *MemoryManager) findAvailableLocked(length uint64, opts findAvailableOp
 	}
 
 	// Prefer hugepage alignment if length is hugepage-aligned and the vma will
-	// actually be eligible for hugepages.
+	// actually be eligible for hugepages. Otherwise, when HostPageSize > PageSize,
+	// prefer a host-page phase matching opts.Offset so mappings stay Uniform.
 	alignment := uint64(hostarch.PageSize)
-	if hostarch.IsHugePageAligned(length) && opts.Mappable == nil && !opts.GrowsDown && !opts.Stack {
+	phase := uint64(0)
+	if hostarch.IsHugePageAligned(length) && opts.Mappable == nil && !opts.GrowsDown && !opts.Stack &&
+		(hostarch.HostPageSize == hostarch.PageSize || hostarch.HostPageOffset(opts.Offset) == 0) {
 		alignment = uint64(hostarch.HugePageSize)
+	} else if hostarch.HostPageSize > hostarch.PageSize {
+		alignment = uint64(hostarch.HostPageSize)
+		phase = hostarch.HostPageOffset(opts.Offset)
 	}
-	return mm.findAlignedAvailableLocked(length, alignment, allowedAR, opts)
+	return mm.findAlignedAvailableLocked(length, alignment, phase, allowedAR, opts)
 }
 
 func (mm *MemoryManager) applicationAddrRange() hostarch.AddrRange {
@@ -251,25 +257,24 @@ func (mm *MemoryManager) applicationAddrRange() hostarch.AddrRange {
 }
 
 // +checklocksread:mm.mappingMu
-func (mm *MemoryManager) findAlignedAvailableLocked(length, alignment uint64, allowedAR hostarch.AddrRange, opts findAvailableOpts) (hostarch.Addr, error) {
+func (mm *MemoryManager) findAlignedAvailableLocked(length, alignment, phase uint64, allowedAR hostarch.AddrRange, opts findAvailableOpts) (hostarch.Addr, error) {
 	if opts.Map32Bit {
-		return mm.findLowestAvailableLocked(length, alignment, allowedAR)
+		return mm.findLowestAvailableLocked(length, alignment, phase, allowedAR)
 	}
 	if mm.layout.DefaultDirection == arch.MmapBottomUp {
-		return mm.findLowestAvailableLocked(length, alignment, hostarch.AddrRange{mm.layout.BottomUpBase, mm.layout.MaxAddr})
+		return mm.findLowestAvailableLocked(length, alignment, phase, hostarch.AddrRange{mm.layout.BottomUpBase, mm.layout.MaxAddr})
 	}
-	return mm.findHighestAvailableLocked(length, alignment, hostarch.AddrRange{mm.layout.MinAddr, mm.layout.TopDownBase})
+	return mm.findHighestAvailableLocked(length, alignment, phase, hostarch.AddrRange{mm.layout.MinAddr, mm.layout.TopDownBase})
 }
 
 // +checklocksread:mm.mappingMu
-func (mm *MemoryManager) findLowestAvailableLocked(length, alignment uint64, bounds hostarch.AddrRange) (hostarch.Addr, error) {
+func (mm *MemoryManager) findLowestAvailableLocked(length, alignment, phase uint64, bounds hostarch.AddrRange) (hostarch.Addr, error) {
 	for gap := mm.vmas.LowerBoundGap(bounds.Start); gap.Ok() && gap.Start() < bounds.End; gap = gap.NextLargeEnoughGap(hostarch.Addr(length)) {
 		if gr := gap.availableRange().Intersect(bounds); uint64(gr.Length()) >= length {
-			// Can we shift up to match the alignment?
-			if offset := uint64(gr.Start) % alignment; offset != 0 {
-				if uint64(gr.Length()) >= length+alignment-offset {
-					// Yes, we're aligned.
-					return gr.Start + hostarch.Addr(alignment-offset), nil
+			// Can we shift up to match (addr & (alignment-1)) == phase?
+			if delta := (phase - uint64(gr.Start)) & (alignment - 1); delta != 0 {
+				if uint64(gr.Length()) >= length+delta {
+					return gr.Start + hostarch.Addr(delta), nil
 				}
 			}
 
@@ -281,15 +286,14 @@ func (mm *MemoryManager) findLowestAvailableLocked(length, alignment uint64, bou
 }
 
 // +checklocksread:mm.mappingMu
-func (mm *MemoryManager) findHighestAvailableLocked(length, alignment uint64, bounds hostarch.AddrRange) (hostarch.Addr, error) {
+func (mm *MemoryManager) findHighestAvailableLocked(length, alignment, phase uint64, bounds hostarch.AddrRange) (hostarch.Addr, error) {
 	for gap := mm.vmas.UpperBoundGap(bounds.End); gap.Ok() && gap.End() > bounds.Start; gap = gap.PrevLargeEnoughGap(hostarch.Addr(length)) {
 		if gr := gap.availableRange().Intersect(bounds); uint64(gr.Length()) >= length {
-			// Can we shift down to match the alignment?
+			// Can we shift down to match (addr & (alignment-1)) == phase?
 			start := gr.End - hostarch.Addr(length)
-			if offset := uint64(start) % alignment; offset != 0 {
-				if gr.Start <= start-hostarch.Addr(offset) {
-					// Yes, we're aligned.
-					return start - hostarch.Addr(offset), nil
+			if delta := (uint64(start) - phase) & (alignment - 1); delta != 0 {
+				if start >= hostarch.Addr(delta) && gr.Start <= start-hostarch.Addr(delta) {
+					return start - hostarch.Addr(delta), nil
 				}
 			}
 

@@ -168,3 +168,23 @@ func (mm *MemoryManager) unmapASLocked(ar hostarch.AddrRange) {
 	ar = ar.Intersect(mm.applicationAddrRange())
 	mm.as.Unmap(ar.Start, uint64(ar.Length()))
 }
+
+// protectASLocked downgrades AddressSpace protections for addresses in ar,
+// falling back to Unmap when the platform does not support ProtectIfMapped or
+// when at has no access bits.
+//
+// +checklocksread:mm.activeMu
+func (mm *MemoryManager) protectASLocked(ar hostarch.AddrRange, at hostarch.AccessType) {
+	if ar.Length() == 0 || mm.as == nil {
+		return
+	}
+	ar = ar.Intersect(mm.applicationAddrRange())
+	if ar.Length() == 0 {
+		return
+	}
+	if protAS, ok := mm.as.(platform.ProtectIfMappedAddressSpace); ok && at.Any() {
+		protAS.ProtectIfMapped(ar, at)
+		return
+	}
+	mm.as.Unmap(ar.Start, uint64(ar.Length()))
+}

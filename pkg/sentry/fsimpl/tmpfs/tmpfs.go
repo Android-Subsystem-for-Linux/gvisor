@@ -45,6 +45,7 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
@@ -87,6 +88,10 @@ type filesystem struct {
 
 	// devMinor is the filesystem's minor device number. devMinor is immutable.
 	devMinor uint32
+
+	// immutableSpaceID uniquely identifies this filesystem for mm's shared
+	// immutable phase-realignment cache. Immutable after mount/restore.
+	immutableSpaceID uint64 `state:"nosave"`
 
 	// mopts contains the tmpfs-specific mount options passed to this
 	// filesystem. Immutable.
@@ -424,6 +429,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		mf:               mf,
 		clock:            clock,
 		devMinor:         devMinor,
+		immutableSpaceID: memmap.NextImmutableSpaceID(),
 		mopts:            strings.Join(printedOpts, ","),
 		usage:            memUsage,
 		huge:             huge,

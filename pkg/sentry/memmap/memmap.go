@@ -17,6 +17,7 @@ package memmap
 
 import (
 	"fmt"
+	"sync/atomic"
 
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -24,6 +25,29 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/safemem"
 )
+
+// ImmutableSourceID uniquely identifies an immutable Mappable backing source
+// within a Sentry instance. SpaceID distinguishes filesystems/namespaces and
+// ObjectID distinguishes immutable files within that space.
+type ImmutableSourceID struct {
+	SpaceID  uint64
+	ObjectID uint64
+}
+
+// ImmutableSource is an optional Mappable capability implemented by read-only
+// immutable files (such as EROFS regular files and F_SEAL_WRITE|F_SEAL_SHRINK
+// memfds) whose existing page contents can never change or shrink.
+type ImmutableSource interface {
+	ImmutableSourceID() (ImmutableSourceID, bool)
+}
+
+var nextImmutableSpaceID atomic.Uint64
+
+// NextImmutableSpaceID allocates a process-unique non-zero space ID for an
+// ImmutableSource namespace.
+func NextImmutableSpaceID() uint64 {
+	return nextImmutableSpaceID.Add(1)
+}
 
 // Mappable represents a memory-mappable object, a mutable mapping from uint64
 // offsets to (File, uint64 File offset) pairs.

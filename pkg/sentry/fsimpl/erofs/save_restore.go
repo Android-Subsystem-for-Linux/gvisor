@@ -23,6 +23,7 @@ import (
 	"gvisor.dev/gvisor/pkg/erofs"
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
@@ -70,6 +71,7 @@ func (fs *filesystem) afterLoad(ctx goContext.Context) {
 		panic(fmt.Sprintf("superblock mismatch detected on restore, got %+v, expected %+v", got, want))
 	}
 	fs.useReadForIO = shouldUseReadForIO(fd)
+	fs.immutableSpaceID = memmap.NextImmutableSpaceID()
 	// We need to update the image in place, as there are other pointers
 	// pointing to this image as well.
 	*fs.image = *newImage

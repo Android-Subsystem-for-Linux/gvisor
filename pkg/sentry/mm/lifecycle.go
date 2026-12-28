@@ -227,10 +227,11 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 	}
 	srcvseg := mm.vmas.FirstSegment()
 	dstpgap := mm2.pmas.FirstGap()
-	var unmapAR hostarch.AddrRange
+	var protAR hostarch.AddrRange
+	var protPerms hostarch.AccessType
 	defer func() {
-		if unmapAR.Length() != 0 {
-			mm.unmapASLocked(unmapAR)
+		if protAR.Length() != 0 {
+			mm.protectASLocked(protAR, protPerms)
 		}
 	}()
 	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
@@ -311,21 +312,20 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 		if !pma.needCOW {
 			pma.needCOW = true
 			if pma.effectivePerms.Write {
-				// We don't want to unmap the whole address space, even though
-				// doing so would reduce calls to unmapASLocked(), because mm
-				// will most likely continue to be used after the fork, so
-				// unmapping pmas unnecessarily will result in extra page
-				// faults. But we do want to merge consecutive AddrRanges
-				// across pma boundaries.
-				if unmapAR.End == srcpseg.Start() {
-					unmapAR.End = srcpseg.End()
-				} else {
-					if unmapAR.Length() != 0 {
-						mm.unmapASLocked(unmapAR)
-					}
-					unmapAR = srcpseg.Range()
-				}
 				pma.effectivePerms.Write = false
+				newPerms := pma.effectivePerms
+				// Coalesce consecutive ranges with identical post-CoW perms to
+				// minimize host syscalls while keeping PROT_EXEC intact via
+				// ProtectIfMapped when supported.
+				if protAR.End == srcpseg.Start() && protPerms == newPerms {
+					protAR.End = srcpseg.End()
+				} else {
+					if protAR.Length() != 0 {
+						mm.protectASLocked(protAR, protPerms)
+					}
+					protAR = srcpseg.Range()
+					protPerms = newPerms
+				}
 			}
 			pma.maxPerms.Write = false
 		}
@@ -395,6 +395,8 @@ func (mm *MemoryManager) forkCopyPMALocked(mm2 *MemoryManager, srcpseg pmaIterat
 		MemCgID:    memCgID,
 		Mode:       pgalloc.AllocateAndWritePopulate,
 		Huge:       huge,
+		Align:      uint64(hostarch.HostPageSize),
+		Phase:      hostarch.HostPageOffset(uint64(copyAR.Start)),
 		ReaderFunc: reader.ReadToBlocks,
 	})
 	if err != nil {

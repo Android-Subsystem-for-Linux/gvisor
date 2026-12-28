@@ -56,25 +56,33 @@ const (
 )
 
 var (
-	// PageShift is the binary log of the system page size.
-	// 4K pages: 2^12 = 4096
-	// 64K pages: 2^16 = 65536
-	PageShift = hostPageShift()
+	// PageShift is the binary log of the guest virtual page size (fixed at 4K
+	// so 4K and 16K arm64 hosts expose a uniform 4K guest page ABI).
+	PageShift uint = MinPageShift
 
-	// PageSize is the system page size.
+	// PageSize is the guest virtual page size.
 	PageSize = uintptr(1) << PageShift
 
 	// PageMask is PageSize - 1.
 	PageMask = PageSize - 1
 
-	// HugePageShift is the binary log of the system huge page size.
+	// HugePageShift is the binary log of the guest huge page size.
 	HugePageShift = hugePageShift(PageShift)
 
-	// HugePageSize is the system huge page size.
+	// HugePageSize is the guest huge page size.
 	HugePageSize = uintptr(1) << HugePageShift
 
 	// HugePageMask is HugePageSize - 1.
 	HugePageMask = HugePageSize - 1
+
+	// HostPageShift is the binary log of the host kernel page size.
+	HostPageShift = hostPageShift()
+
+	// HostPageSize is the host kernel page size.
+	HostPageSize = uintptr(1) << HostPageShift
+
+	// HostPageMask is HostPageSize - 1.
+	HostPageMask = HostPageSize - 1
 )
 
 // hugePageShift returns the binary log of the huge page size for the given
@@ -110,6 +118,26 @@ func SetPageShiftForTesting(shift uint) (restore func()) {
 	}
 }
 
+func setHostPageShift(shift uint) {
+	HostPageShift = shift
+	HostPageSize = uintptr(1) << HostPageShift
+	HostPageMask = HostPageSize - 1
+}
+
+// SetHostPageShiftForTesting sets HostPageShift and the values derived from it,
+// and returns a function that restores them. Only for unsynchronized tests that
+// do not rely on real host kernel syscalls matching the overridden size.
+func SetHostPageShiftForTesting(shift uint) (restore func()) {
+	if !IsSupportedPageSize(1 << shift) {
+		panic(fmt.Sprintf("unsupported host page shift %d", shift))
+	}
+	oldShift := HostPageShift
+	setHostPageShift(shift)
+	return func() {
+		setHostPageShift(oldShift)
+	}
+}
+
 // hostPageShift returns the binary log of the host page size. It doesn't panic
 // on unsupported sizes, since tools import hostarch.
 func hostPageShift() uint {
@@ -124,7 +152,7 @@ func hostPageShift() uint {
 // IsSupportedPageSize returns true if gVisor supports running on hosts with
 // the given page size.
 func IsSupportedPageSize(size int) bool {
-	return size == 1<<12 || size == 1<<16
+	return size == 1<<12 || size == 1<<14 || size == 1<<16
 }
 
 var (
