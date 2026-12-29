@@ -999,6 +999,9 @@ func SendMsg(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr
 		return 0, nil, linuxerr.ENOTSOCK
 	}
 
+	// Linux ignores receive-only MSG_CMSG_CLOEXEC on sendmsg(2).
+	flags &^= linux.MSG_CMSG_CLOEXEC
+
 	// Reject flags that we don't handle yet.
 	if flags & ^(linux.MSG_DONTWAIT|linux.MSG_EOR|linux.MSG_MORE|linux.MSG_NOSIGNAL) != 0 {
 		return 0, nil, linuxerr.EINVAL
@@ -1040,6 +1043,9 @@ func SendMMsg(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 	if !ok {
 		return 0, nil, linuxerr.ENOTSOCK
 	}
+
+	// Linux ignores receive-only MSG_CMSG_CLOEXEC on sendmmsg(2).
+	flags &^= linux.MSG_CMSG_CLOEXEC
 
 	// Reject flags that we don't handle yet.
 	if flags & ^(linux.MSG_DONTWAIT|linux.MSG_EOR|linux.MSG_MORE|linux.MSG_NOSIGNAL) != 0 {
