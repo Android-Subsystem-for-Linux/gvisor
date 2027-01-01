@@ -16,6 +16,7 @@ package sys
 
 import (
 	"bytes"
+	goContext "context"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -90,42 +91,107 @@ type CustomSysfs struct {
 	DevCharProvider DynamicDirProvider
 }
 
-func (d *CustomDir) hasDynamic() bool {
-	if d == nil {
-		return false
-	}
-	if len(d.Dynamic) > 0 || d.DynamicProvider != nil {
-		return true
-	}
-	for _, sub := range d.Dirs {
-		if sub.hasDynamic() {
-			return true
-		}
-	}
-	return false
+type restoreCustomSysfsKey struct{}
+
+// WithRestoreCustomSysfs associates custom sysfs definitions with ctx so that
+// dynamic sysfs files and DynamicDirProvider subtrees can rebind during restore.
+func WithRestoreCustomSysfs(ctx context.Context, custom *CustomSysfs) context.Context {
+	return context.WithValue(ctx, restoreCustomSysfsKey{}, custom)
 }
 
-func (c *CustomSysfs) hasDynamic() bool {
-	if c == nil {
-		return false
+func restoreCustomSysfsFromContext(ctx goContext.Context) *CustomSysfs {
+	if ctx == nil {
+		return nil
 	}
-	if c.DevCharProvider != nil {
-		return true
+	custom, _ := ctx.Value(restoreCustomSysfsKey{}).(*CustomSysfs)
+	return custom
+}
+
+func restoreContext(ctx goContext.Context) context.Context {
+	if gctx, ok := ctx.(context.Context); ok {
+		return gctx
 	}
-	for _, dirs := range []map[string]*CustomDir{c.Devices, c.Class, c.Bus} {
-		for _, d := range dirs {
-			if d.hasDynamic() {
-				return true
-			}
+	return context.Background()
+}
+
+func joinCustomPath(base []string, elem string) []string {
+	p := make([]string, len(base)+1)
+	copy(p, base)
+	p[len(base)] = elem
+	return p
+}
+
+func (c *CustomSysfs) lookupCustomDir(customPath []string) *CustomDir {
+	if c == nil || len(customPath) < 2 {
+		return nil
+	}
+	var root map[string]*CustomDir
+	switch customPath[0] {
+	case "devices":
+		root = c.Devices
+	case "class":
+		root = c.Class
+	case "bus":
+		root = c.Bus
+	default:
+		return nil
+	}
+	cur := root[customPath[1]]
+	for _, elem := range customPath[2:] {
+		if cur == nil {
+			return nil
 		}
+		cur = cur.Dirs[elem]
 	}
-	return false
+	return cur
+}
+
+func (c *CustomSysfs) lookupDirProvider(customPath []string) (DynamicDirProvider, bool) {
+	if c == nil || len(customPath) < 2 {
+		return nil, false
+	}
+	if len(customPath) == 2 && customPath[0] == "dev" && customPath[1] == "char" {
+		if c.DevCharProvider == nil {
+			return nil, false
+		}
+		return c.DevCharProvider, true
+	}
+	d := c.lookupCustomDir(customPath)
+	if d == nil || d.DynamicProvider == nil {
+		return nil, false
+	}
+	return d.DynamicProvider, true
+}
+
+func (c *CustomSysfs) lookupDynamicContent(customPath []string) (DynamicContent, bool) {
+	if c == nil || len(customPath) < 3 {
+		return nil, false
+	}
+	d := c.lookupCustomDir(customPath[:len(customPath)-1])
+	if d == nil {
+		return nil, false
+	}
+	gen := d.Dynamic[customPath[len(customPath)-1]]
+	if gen == nil {
+		return nil, false
+	}
+	return gen, true
 }
 
 // +stateify savable
 type dynamicFile struct {
 	kernfs.DynamicBytesFile
-	gen DynamicContent `state:"nosave"`
+	customPath []string
+	gen        DynamicContent `state:"nosave"`
+}
+
+func (f *dynamicFile) afterLoad(ctx goContext.Context) {
+	if len(f.customPath) == 0 {
+		return
+	}
+	if custom := restoreCustomSysfsFromContext(ctx); custom != nil {
+		f.gen, _ = custom.lookupDynamicContent(f.customPath)
+	}
 }
 
 // Generate implements vfs.DynamicBytesSource.Generate.
@@ -141,8 +207,11 @@ func (*dynamicFile) StatFS(context.Context, *vfs.Filesystem) (linux.Statfs, erro
 	return vfs.GenericStatFS(linux.SYSFS_MAGIC), nil
 }
 
-func (fs *filesystem) newDynamicFile(ctx context.Context, creds *auth.Credentials, mode linux.FileMode, gen DynamicContent) kernfs.Inode {
-	f := &dynamicFile{gen: gen}
+func (fs *filesystem) newDynamicFile(ctx context.Context, creds *auth.Credentials, mode linux.FileMode, gen DynamicContent, customPath []string) *dynamicFile {
+	f := &dynamicFile{
+		customPath: customPath,
+		gen:        gen,
+	}
 	f.Init(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), f, mode&linux.PermissionsMask)
 	return f
 }
@@ -150,8 +219,42 @@ func (fs *filesystem) newDynamicFile(ctx context.Context, creds *auth.Credential
 // +stateify savable
 type dynamicGenFile struct {
 	dynamicFile
+	parentDir      *dynamicDir
 	parentProvider DynamicDirProvider `state:"nosave"`
+	entryName      string
 	entryGen       uint64
+}
+
+func (f *dynamicGenFile) beforeSave() {
+	if f.parentProvider == nil || !f.parentProvider.EntryValid(f.entryName, f.entryGen) {
+		f.parentDir = nil
+	}
+}
+
+func (f *dynamicGenFile) afterLoad(ctx goContext.Context) {
+	if f.parentDir == nil {
+		return
+	}
+	custom := restoreCustomSysfsFromContext(ctx)
+	if custom == nil {
+		f.parentDir = nil
+		return
+	}
+	gctx := restoreContext(ctx)
+	f.parentDir.rebind(gctx, custom)
+	if f.parentDir.provider == nil {
+		f.parentDir = nil
+		return
+	}
+	ent, ok := f.parentDir.provider.Lookup(gctx, f.entryName)
+	if !ok || ent.Kind != DynamicEntryFile {
+		f.parentDir = nil
+		return
+	}
+	f.parentProvider = f.parentDir.provider
+	f.entryGen = ent.Gen
+	f.gen = ent.Content
+	f.parentDir.recordRestoredIno(f.entryName, ent.Gen, f.Ino())
 }
 
 // Valid implements kernfs.Inode.Valid.
@@ -162,21 +265,61 @@ func (f *dynamicGenFile) Valid(_ context.Context, _ *kernfs.Dentry, name string)
 	return f.parentProvider.EntryValid(name, f.entryGen)
 }
 
-func (fs *filesystem) newDynamicGenFile(ctx context.Context, creds *auth.Credentials, mode linux.FileMode, ino uint64, gen DynamicContent, parent DynamicDirProvider, entryGen uint64) kernfs.Inode {
+func (fs *filesystem) newDynamicGenFile(ctx context.Context, creds *auth.Credentials, mode linux.FileMode, ino uint64, gen DynamicContent, parentDir *dynamicDir, entryName string, entryGen uint64) kernfs.Inode {
 	f := &dynamicGenFile{
 		dynamicFile:    dynamicFile{gen: gen},
-		parentProvider: parent,
+		parentDir:      parentDir,
+		parentProvider: parentDir.provider,
+		entryName:      entryName,
 		entryGen:       entryGen,
 	}
-	f.Init(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, ino, &f.dynamicFile, mode&linux.PermissionsMask)
+	f.Init(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, ino, f, mode&linux.PermissionsMask)
 	return f
 }
 
 // +stateify savable
 type dynamicSymlink struct {
 	kernfs.StaticSymlink
+	parentDir      *dynamicDir
 	parentProvider DynamicDirProvider `state:"nosave"`
+	entryName      string
 	entryGen       uint64
+}
+
+func (s *dynamicSymlink) beforeSave() {
+	if s.parentProvider == nil || !s.parentProvider.EntryValid(s.entryName, s.entryGen) {
+		s.parentDir = nil
+	}
+}
+
+func (s *dynamicSymlink) afterLoad(ctx goContext.Context) {
+	if s.parentDir == nil {
+		return
+	}
+	custom := restoreCustomSysfsFromContext(ctx)
+	if custom == nil {
+		s.parentDir = nil
+		return
+	}
+	gctx := restoreContext(ctx)
+	s.parentDir.rebind(gctx, custom)
+	if s.parentDir.provider == nil {
+		s.parentDir = nil
+		return
+	}
+	ent, ok := s.parentDir.provider.Lookup(gctx, s.entryName)
+	if !ok || ent.Kind != DynamicEntrySymlink {
+		s.parentDir = nil
+		return
+	}
+	target, err := s.Readlink(gctx, nil)
+	if err != nil || ent.Target != target {
+		s.parentDir = nil
+		return
+	}
+	s.parentProvider = s.parentDir.provider
+	s.entryGen = ent.Gen
+	s.parentDir.recordRestoredIno(s.entryName, ent.Gen, s.Ino())
 }
 
 // Valid implements kernfs.Inode.Valid.
@@ -192,9 +335,11 @@ func (*dynamicSymlink) StatFS(context.Context, *vfs.Filesystem) (linux.Statfs, e
 	return vfs.GenericStatFS(linux.SYSFS_MAGIC), nil
 }
 
-func (fs *filesystem) newDynamicSymlink(ctx context.Context, creds *auth.Credentials, ino uint64, target string, parent DynamicDirProvider, entryGen uint64) kernfs.Inode {
+func (fs *filesystem) newDynamicSymlink(ctx context.Context, creds *auth.Credentials, ino uint64, target string, parentDir *dynamicDir, entryName string, entryGen uint64) kernfs.Inode {
 	s := &dynamicSymlink{
-		parentProvider: parent,
+		parentDir:      parentDir,
+		parentProvider: parentDir.provider,
+		entryName:      entryName,
 		entryGen:       entryGen,
 	}
 	s.Init(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, ino, target)
@@ -211,8 +356,12 @@ type dynamicDir struct {
 	dir
 	fs             *filesystem
 	creds          *auth.Credentials
+	customPath     []string
+	parentDir      *dynamicDir
+	entryName      string
 	provider       DynamicDirProvider    `state:"nosave"`
 	parentProvider DynamicDirProvider    `state:"nosave"`
+	rebound        bool                  `state:"nosave"`
 	entryGen       uint64
 	staticNames    map[string]struct{}
 	inodesMu       sync.Mutex            `state:"nosave"`
@@ -221,6 +370,59 @@ type dynamicDir struct {
 
 var _ kernfs.Inode = (*dynamicDir)(nil)
 
+func (d *dynamicDir) beforeSave() {
+	if len(d.customPath) == 0 && (d.parentProvider == nil || !d.parentProvider.EntryValid(d.entryName, d.entryGen)) {
+		d.parentDir = nil
+	}
+}
+
+func (d *dynamicDir) afterLoad(ctx goContext.Context) {
+	d.rebind(restoreContext(ctx), restoreCustomSysfsFromContext(ctx))
+}
+
+func (d *dynamicDir) rebind(ctx context.Context, custom *CustomSysfs) {
+	if d.rebound {
+		return
+	}
+	d.rebound = true
+	if custom == nil {
+		if len(d.customPath) == 0 {
+			d.parentDir = nil
+		}
+		return
+	}
+	if len(d.customPath) > 0 {
+		d.provider, _ = custom.lookupDirProvider(d.customPath)
+		return
+	}
+	if d.parentDir == nil {
+		return
+	}
+	d.parentDir.rebind(ctx, custom)
+	if d.parentDir.provider == nil {
+		d.parentDir = nil
+		return
+	}
+	ent, ok := d.parentDir.provider.Lookup(ctx, d.entryName)
+	if !ok || ent.Kind != DynamicEntryDir {
+		d.parentDir = nil
+		return
+	}
+	d.parentProvider = d.parentDir.provider
+	d.entryGen = ent.Gen
+	d.provider = ent.Dir
+	d.parentDir.recordRestoredIno(d.entryName, ent.Gen, d.Ino())
+}
+
+func (d *dynamicDir) recordRestoredIno(name string, gen, ino uint64) {
+	d.inodesMu.Lock()
+	defer d.inodesMu.Unlock()
+	if d.inodes == nil {
+		d.inodes = make(map[string]dynamicIno)
+	}
+	d.inodes[name] = dynamicIno{gen: gen, ino: ino}
+}
+
 func (fs *filesystem) newDynamicDir(
 	ctx context.Context,
 	creds *auth.Credentials,
@@ -228,12 +430,21 @@ func (fs *filesystem) newDynamicDir(
 	ino uint64,
 	contents map[string]kernfs.Inode,
 	provider DynamicDirProvider,
-	parentProvider DynamicDirProvider,
+	parentDir *dynamicDir,
+	entryName string,
 	entryGen uint64,
-) kernfs.Inode {
+	customPath []string,
+) *dynamicDir {
+	var parentProvider DynamicDirProvider
+	if parentDir != nil {
+		parentProvider = parentDir.provider
+	}
 	d := &dynamicDir{
 		fs:             fs,
 		creds:          creds,
+		customPath:     customPath,
+		parentDir:      parentDir,
+		entryName:      entryName,
 		provider:       provider,
 		parentProvider: parentProvider,
 		entryGen:       entryGen,
@@ -271,8 +482,11 @@ func (d *dynamicDir) entryInoLocked(name string, gen uint64) uint64 {
 
 // Valid implements kernfs.Inode.Valid.
 func (d *dynamicDir) Valid(_ context.Context, _ *kernfs.Dentry, name string) bool {
-	if d.parentProvider == nil {
+	if len(d.customPath) > 0 {
 		return true
+	}
+	if d.parentProvider == nil {
+		return false
 	}
 	return d.parentProvider.EntryValid(name, d.entryGen)
 }
@@ -302,7 +516,7 @@ func (d *dynamicDir) Lookup(ctx context.Context, name string) (kernfs.Inode, err
 	if !ok {
 		return nil, linuxerr.ENOENT
 	}
-	return d.fs.buildDynamicEntry(ctx, d.creds, d.provider, ent, d.entryIno(ent.Name, ent.Gen)), nil
+	return d.fs.buildDynamicEntry(ctx, d.creds, d, ent, d.entryIno(ent.Name, ent.Gen)), nil
 }
 
 // IterDirents implements kernfs.Inode.IterDirents.
@@ -379,22 +593,22 @@ func (d *dynamicDir) Stat(ctx context.Context, fs *vfs.Filesystem, opts vfs.Stat
 	return stat, nil
 }
 
-func (fs *filesystem) buildDynamicEntry(ctx context.Context, creds *auth.Credentials, parent DynamicDirProvider, ent DynamicEntry, ino uint64) kernfs.Inode {
+func (fs *filesystem) buildDynamicEntry(ctx context.Context, creds *auth.Credentials, parentDir *dynamicDir, ent DynamicEntry, ino uint64) kernfs.Inode {
 	switch ent.Kind {
 	case DynamicEntryDir:
 		mode := ent.Mode
 		if mode == 0 {
 			mode = defaultSysDirMode
 		}
-		return fs.newDynamicDir(ctx, creds, mode, ino, nil, ent.Dir, parent, ent.Gen)
+		return fs.newDynamicDir(ctx, creds, mode, ino, nil, ent.Dir, parentDir, ent.Name, ent.Gen, nil)
 	case DynamicEntrySymlink:
-		return fs.newDynamicSymlink(ctx, creds, ino, ent.Target, parent, ent.Gen)
+		return fs.newDynamicSymlink(ctx, creds, ino, ent.Target, parentDir, ent.Name, ent.Gen)
 	default:
 		mode := ent.Mode
 		if mode == 0 {
 			mode = defaultSysMode
 		}
-		return fs.newDynamicGenFile(ctx, creds, mode, ino, ent.Content, parent, ent.Gen)
+		return fs.newDynamicGenFile(ctx, creds, mode, ino, ent.Content, parentDir, ent.Name, ent.Gen)
 	}
 }
 
@@ -405,22 +619,35 @@ func putInode(ctx context.Context, entries map[string]kernfs.Inode, name string,
 	entries[name] = inode
 }
 
-func (fs *filesystem) buildCustomDir(ctx context.Context, creds *auth.Credentials, d *CustomDir) kernfs.Inode {
+func (fs *filesystem) buildCustomDir(ctx context.Context, creds *auth.Credentials, d *CustomDir, dirPath []string) kernfs.Inode {
 	entries := make(map[string]kernfs.Inode, len(d.Dirs)+len(d.Files)+len(d.Dynamic)+len(d.Symlinks))
 	for name, content := range d.Files {
 		putInode(ctx, entries, name, fs.newStaticFile(ctx, creds, defaultSysMode, content))
 	}
 	for name, gen := range d.Dynamic {
-		putInode(ctx, entries, name, fs.newDynamicFile(ctx, creds, defaultSysMode, gen))
+		if gen == nil {
+			continue
+		}
+		putInode(ctx, entries, name, fs.newDynamicFile(ctx, creds, defaultSysMode, gen, joinCustomPath(dirPath, name)))
 	}
 	for name, target := range d.Symlinks {
 		putInode(ctx, entries, name, kernfs.NewStaticSymlink(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), target))
 	}
 	for name, sub := range d.Dirs {
-		putInode(ctx, entries, name, fs.buildCustomDir(ctx, creds, sub))
+		if sub == nil {
+			continue
+		}
+		putInode(ctx, entries, name, fs.buildCustomDir(ctx, creds, sub, joinCustomPath(dirPath, name)))
+	}
+	for _, inode := range entries {
+		if df, ok := inode.(*dynamicFile); ok {
+			fs.customDynFiles = append(fs.customDynFiles, df)
+		}
 	}
 	if d.DynamicProvider != nil {
-		return fs.newDynamicDir(ctx, creds, defaultSysDirMode, fs.NextIno(), entries, d.DynamicProvider, nil, 0)
+		dd := fs.newDynamicDir(ctx, creds, defaultSysDirMode, fs.NextIno(), entries, d.DynamicProvider, nil, "", 0, dirPath)
+		fs.customDynDirs = append(fs.customDynDirs, dd)
+		return dd
 	}
 	return fs.newDir(ctx, creds, defaultSysDirMode, entries)
 }
@@ -435,13 +662,22 @@ func (fs *filesystem) applyCustomSysfs(
 		return
 	}
 	for name, d := range custom.Devices {
-		putInode(ctx, devicesSub, name, fs.buildCustomDir(ctx, creds, d))
+		if d == nil {
+			continue
+		}
+		putInode(ctx, devicesSub, name, fs.buildCustomDir(ctx, creds, d, []string{"devices", name}))
 	}
 	for name, d := range custom.Class {
-		putInode(ctx, classSub, name, fs.buildCustomDir(ctx, creds, d))
+		if d == nil {
+			continue
+		}
+		putInode(ctx, classSub, name, fs.buildCustomDir(ctx, creds, d, []string{"class", name}))
 	}
 	for name, d := range custom.Bus {
-		putInode(ctx, busSub, name, fs.buildCustomDir(ctx, creds, d))
+		if d == nil {
+			continue
+		}
+		putInode(ctx, busSub, name, fs.buildCustomDir(ctx, creds, d, []string{"bus", name}))
 	}
 	for name, target := range custom.DevChar {
 		putInode(ctx, devCharSub, name, kernfs.NewStaticSymlink(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), target))

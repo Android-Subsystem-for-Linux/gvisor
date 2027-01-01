@@ -17,6 +17,7 @@ package sys
 import (
 	"fmt"
 	"path"
+	"strings"
 
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
@@ -29,9 +30,6 @@ var _ vfs.FilesystemImplSaveRestoreExtension = (*filesystem)(nil)
 
 // PrepareSave implements vfs.FilesystemImplSaveRestoreExtension.PrepareSave.
 func (fs *filesystem) PrepareSave(ctx context.Context, _ vfs.PrepareSaveOptions) error {
-	if fs.hasCustomDyn {
-		return fmt.Errorf("sysfs: cannot save filesystem with custom dynamic sysfs entries")
-	}
 	// Cached dentries can be recreated on demand after restore, so
 	// do not save them.
 	fs.EvictCachedDentries(ctx)
@@ -41,13 +39,30 @@ func (fs *filesystem) PrepareSave(ctx context.Context, _ vfs.PrepareSaveOptions)
 // BeforeResume implements vfs.FilesystemImplSaveRestoreExtension.BeforeResume.
 func (fs *filesystem) BeforeResume(ctx context.Context) {}
 
+func (fs *filesystem) verifyRestoredCustomDynamic() error {
+	for _, d := range fs.customDynDirs {
+		if d.provider == nil {
+			return fmt.Errorf("sysfs: missing restored DynamicDirProvider for /sys/%s", strings.Join(d.customPath, "/"))
+		}
+	}
+	for _, f := range fs.customDynFiles {
+		if f.gen == nil {
+			return fmt.Errorf("sysfs: missing restored DynamicContent for /sys/%s", strings.Join(f.customPath, "/"))
+		}
+	}
+	return nil
+}
+
 // CompleteRestore implements
 // vfs.FilesystemImplSaveRestoreExtension.CompleteRestore.
 func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRestoreOptions) error {
-	// If TPU proxy paths are not enabled, there is nothing to restore. Otherwise,
-	// we need to repopulate the PCI devices and IOMMU groups from a potentially
-	// different host. The easiest way to do that is just rebuild these paths from
-	// scratch.
+	if err := fs.verifyRestoredCustomDynamic(); err != nil {
+		return err
+	}
+	// If TPU proxy paths are not enabled, there is nothing else to restore.
+	// Otherwise, rebuild the PCI devices and IOMMU groups from a potentially
+	// different host. Note that the TPU proxy rebuild does not preserve custom
+	// sysfs overlays.
 	if !fs.enableTPUProxyPaths {
 		return nil
 	}

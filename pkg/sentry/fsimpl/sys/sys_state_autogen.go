@@ -15,6 +15,7 @@ func (f *dynamicFile) StateTypeName() string {
 func (f *dynamicFile) StateFields() []string {
 	return []string{
 		"DynamicBytesFile",
+		"customPath",
 	}
 }
 
@@ -24,13 +25,19 @@ func (f *dynamicFile) beforeSave() {}
 func (f *dynamicFile) StateSave(stateSinkObject state.Sink) {
 	f.beforeSave()
 	stateSinkObject.Save(0, &f.DynamicBytesFile)
+	stateSinkObject.Save(1, &f.customPath)
 }
-
-func (f *dynamicFile) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (f *dynamicFile) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &f.DynamicBytesFile)
+	stateSourceObject.Load(1, &f.customPath)
+	stateSourceObject.AfterLoadTo(f)
+}
+
+// +checklocksignore
+func (f *dynamicFile) StateAfterLoad(ctx context.Context) {
+	f.afterLoad(ctx)
 }
 
 func (f *dynamicGenFile) StateTypeName() string {
@@ -40,25 +47,33 @@ func (f *dynamicGenFile) StateTypeName() string {
 func (f *dynamicGenFile) StateFields() []string {
 	return []string{
 		"dynamicFile",
+		"parentDir",
+		"entryName",
 		"entryGen",
 	}
 }
-
-func (f *dynamicGenFile) beforeSave() {}
 
 // +checklocksignore
 func (f *dynamicGenFile) StateSave(stateSinkObject state.Sink) {
 	f.beforeSave()
 	stateSinkObject.Save(0, &f.dynamicFile)
-	stateSinkObject.SaveUint64(1, &f.entryGen)
+	stateSinkObject.Save(1, &f.parentDir)
+	stateSinkObject.SaveString(2, &f.entryName)
+	stateSinkObject.SaveUint64(3, &f.entryGen)
 }
-
-func (f *dynamicGenFile) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (f *dynamicGenFile) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &f.dynamicFile)
-	stateSourceObject.LoadUint64(1, &f.entryGen)
+	stateSourceObject.Load(1, &f.parentDir)
+	stateSourceObject.LoadString(2, &f.entryName)
+	stateSourceObject.LoadUint64(3, &f.entryGen)
+	stateSourceObject.AfterLoadTo(f)
+}
+
+// +checklocksignore
+func (f *dynamicGenFile) StateAfterLoad(ctx context.Context) {
+	f.afterLoad(ctx)
 }
 
 func (s *dynamicSymlink) StateTypeName() string {
@@ -68,25 +83,33 @@ func (s *dynamicSymlink) StateTypeName() string {
 func (s *dynamicSymlink) StateFields() []string {
 	return []string{
 		"StaticSymlink",
+		"parentDir",
+		"entryName",
 		"entryGen",
 	}
 }
-
-func (s *dynamicSymlink) beforeSave() {}
 
 // +checklocksignore
 func (s *dynamicSymlink) StateSave(stateSinkObject state.Sink) {
 	s.beforeSave()
 	stateSinkObject.Save(0, &s.StaticSymlink)
-	stateSinkObject.SaveUint64(1, &s.entryGen)
+	stateSinkObject.Save(1, &s.parentDir)
+	stateSinkObject.SaveString(2, &s.entryName)
+	stateSinkObject.SaveUint64(3, &s.entryGen)
 }
-
-func (s *dynamicSymlink) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (s *dynamicSymlink) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &s.StaticSymlink)
-	stateSourceObject.LoadUint64(1, &s.entryGen)
+	stateSourceObject.Load(1, &s.parentDir)
+	stateSourceObject.LoadString(2, &s.entryName)
+	stateSourceObject.LoadUint64(3, &s.entryGen)
+	stateSourceObject.AfterLoadTo(s)
+}
+
+// +checklocksignore
+func (s *dynamicSymlink) StateAfterLoad(ctx context.Context) {
+	s.afterLoad(ctx)
 }
 
 func (d *dynamicDir) StateTypeName() string {
@@ -98,12 +121,13 @@ func (d *dynamicDir) StateFields() []string {
 		"dir",
 		"fs",
 		"creds",
+		"customPath",
+		"parentDir",
+		"entryName",
 		"entryGen",
 		"staticNames",
 	}
 }
-
-func (d *dynamicDir) beforeSave() {}
 
 // +checklocksignore
 func (d *dynamicDir) StateSave(stateSinkObject state.Sink) {
@@ -111,19 +135,29 @@ func (d *dynamicDir) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(0, &d.dir)
 	stateSinkObject.Save(1, &d.fs)
 	stateSinkObject.Save(2, &d.creds)
-	stateSinkObject.SaveUint64(3, &d.entryGen)
-	stateSinkObject.Save(4, &d.staticNames)
+	stateSinkObject.Save(3, &d.customPath)
+	stateSinkObject.Save(4, &d.parentDir)
+	stateSinkObject.SaveString(5, &d.entryName)
+	stateSinkObject.SaveUint64(6, &d.entryGen)
+	stateSinkObject.Save(7, &d.staticNames)
 }
-
-func (d *dynamicDir) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (d *dynamicDir) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &d.dir)
 	stateSourceObject.Load(1, &d.fs)
 	stateSourceObject.Load(2, &d.creds)
-	stateSourceObject.LoadUint64(3, &d.entryGen)
-	stateSourceObject.Load(4, &d.staticNames)
+	stateSourceObject.Load(3, &d.customPath)
+	stateSourceObject.Load(4, &d.parentDir)
+	stateSourceObject.LoadString(5, &d.entryName)
+	stateSourceObject.LoadUint64(6, &d.entryGen)
+	stateSourceObject.Load(7, &d.staticNames)
+	stateSourceObject.AfterLoadTo(d)
+}
+
+// +checklocksignore
+func (d *dynamicDir) StateAfterLoad(ctx context.Context) {
+	d.afterLoad(ctx)
 }
 
 func (r *dirRefs) StateTypeName() string {
@@ -304,6 +338,8 @@ func (fs *filesystem) StateFields() []string {
 		"enableTPUProxyPaths",
 		"testSysfsPathPrefix",
 		"productName",
+		"customDynDirs",
+		"customDynFiles",
 		"root",
 	}
 }
@@ -318,7 +354,9 @@ func (fs *filesystem) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveBool(2, &fs.enableTPUProxyPaths)
 	stateSinkObject.SaveString(3, &fs.testSysfsPathPrefix)
 	stateSinkObject.SaveString(4, &fs.productName)
-	stateSinkObject.Save(5, &fs.root)
+	stateSinkObject.Save(5, &fs.customDynDirs)
+	stateSinkObject.Save(6, &fs.customDynFiles)
+	stateSinkObject.Save(7, &fs.root)
 }
 
 func (fs *filesystem) afterLoad(context.Context) {}
@@ -330,7 +368,9 @@ func (fs *filesystem) StateLoad(ctx context.Context, stateSourceObject state.Sou
 	stateSourceObject.LoadBool(2, &fs.enableTPUProxyPaths)
 	stateSourceObject.LoadString(3, &fs.testSysfsPathPrefix)
 	stateSourceObject.LoadString(4, &fs.productName)
-	stateSourceObject.Load(5, &fs.root)
+	stateSourceObject.Load(5, &fs.customDynDirs)
+	stateSourceObject.Load(6, &fs.customDynFiles)
+	stateSourceObject.Load(7, &fs.root)
 }
 
 func (d *dir) StateTypeName() string {
@@ -590,10 +630,10 @@ func (ef *errorFile) StateLoad(ctx context.Context, stateSourceObject state.Sour
 }
 
 func init() {
-	state.RegisterNoHooks((*dynamicFile)(nil))
-	state.RegisterNoHooks((*dynamicGenFile)(nil))
-	state.RegisterNoHooks((*dynamicSymlink)(nil))
-	state.RegisterNoHooks((*dynamicDir)(nil))
+	state.RegisterStruct((*dynamicFile)(nil))
+	state.RegisterStruct((*dynamicGenFile)(nil))
+	state.RegisterStruct((*dynamicSymlink)(nil))
+	state.RegisterStruct((*dynamicDir)(nil))
 	state.RegisterStruct((*dirRefs)(nil))
 	state.RegisterNoHooks((*kcovInode)(nil))
 	state.RegisterNoHooks((*kcovFD)(nil))
